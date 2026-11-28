@@ -31,6 +31,10 @@ reqwest = { version = "0.13", default-features = false, features = [
 ] }
 
 [dev-dependencies]
+# Negative test for the dependency-review allow-list migration (PR #445):
+# sequoia-openpgp is LGPL-2.0-or-later, outside the allow list, so
+# dependency-review must fail on this branch. Scratch only; never merged.
+sequoia-openpgp = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 wiremock = "0.6"
 # The lock keeps its bincode-next at 2.x: 3.1 needs Rust 1.90.
