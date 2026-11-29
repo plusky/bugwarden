@@ -270,3 +270,7 @@ A release is one push of an annotated tag; nothing is released by hand.
   re-run of a partially failed release is safe. A published version can be
   yanked but never replaced: treat the tag push as irreversible, and prefer
   fixing forward with a new patch version.
+
+## Follow-ups
+
+- Blocking findings stay on the PR. Anything else — a follow-up, a nit, a future improvement — gets filed as a GitHub issue so it is not lost. Check for duplicates first; link the existing issue instead of opening a new one.
