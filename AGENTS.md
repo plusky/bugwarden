@@ -274,3 +274,4 @@ A release is one push of an annotated tag; nothing is released by hand.
 ## Follow-ups
 
 - Blocking findings stay on the PR. Anything else — a follow-up, a nit, a future improvement — gets filed as a GitHub issue so it is not lost. Check for duplicates first; link the existing issue instead of opening a new one.
+- Security-sensitive findings (guard bypasses, hidden-bug information, anything the audit stream redacts) go through the private route in `SECURITY.md`, never a public issue, PR comment or review body. The PR gets a content-free note that a private report exists.
