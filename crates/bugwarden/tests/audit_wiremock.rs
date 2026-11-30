@@ -617,6 +617,73 @@ async fn unknown_attachment_id_records_a_ruleless_denial() {
 }
 
 #[tokio::test]
+async fn unknown_attachment_id_still_pays_the_whoami_under_an_identity_policy() {
+    // The bug-id-0 pad classifies through the scope, so the whoami is paid
+    // even when the metadata fetch found nothing (I2): the lookup count is
+    // a function of the policy alone. The record's upstream count pins it
+    // here — whoami, metadata fetch, id-0 classify — and the whoami mock's
+    // own `.expect(1)` pins it independently at the mock server.
+    let mock = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/rest/whoami"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 1, "name": "reporter@example.com", "real_name": "Reporter",
+        })))
+        .expect(1)
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/rest/bug/attachment/999"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "attachments": {} })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/rest/bug"))
+        .and(query_param("id", "0"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "bugs": [] })))
+        .mount(&mock)
+        .await;
+    let policy = concat!(
+        "[[rule]]\nname = \"my-own-reports\"\naction = \"restrict\"\n",
+        "capabilities = [\"read\", \"comments\", \"history\", \"attachments\"]\n",
+        "operations = [\"access\"]\n",
+        "[rule.match]\ncreated_by_me = true\n",
+        "[[rule]]\nname = \"group-restricted\"\naction = \"deny\"\n",
+        "[rule.match]\ngroup_restricted = true\n",
+    );
+    let audited = audited_client_for(policy, &mock, "test-key").await;
+    let before = upstream_hits(&mock).await;
+    let denied = call(
+        &audited.client,
+        "download_attachment",
+        json!({ "attachment_id": 999 }),
+    )
+    .await;
+    assert_eq!(denied.is_error, Some(true));
+    let hits = upstream_hits(&mock).await - before;
+    assert_eq!(
+        hits, 3,
+        "the unknown-id download pays whoami + metadata + id-0 classify"
+    );
+    let events = read_events(&audited.audit_path);
+    let tc = last_tool_call(&events);
+    let guard = tc.guard.as_ref().expect("the guard was consulted");
+    assert_eq!(guard.verdict, Verdict::Denied);
+    assert_eq!(
+        guard.rule.as_deref(),
+        None,
+        "a padding denial names no rule: {:?}",
+        guard.rule
+    );
+    assert_eq!(
+        tc.upstream.map_or(0, |u| u.requests) as usize,
+        hits,
+        "the record carries every upstream request it made: {:?}",
+        tc.upstream
+    );
+}
+
+#[tokio::test]
 async fn a_default_decided_call_records_the_literal_default_rule() {
     // Issue #67: the policy default is a NAMED decision. Both arms of it
     // write the literal "default" into the record — an absent rule means
