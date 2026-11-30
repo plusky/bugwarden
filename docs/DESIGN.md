@@ -245,7 +245,9 @@ Dependency direction: `bugwarden -> bugwarden-core`, never the reverse.
   and free-text bug content are unrepresentable in the audit event type.
   Client-visible responses are byte-identical with auditing on, off, or
   failing — except the scoped fail-closed refusals, which reuse the tools'
-  existing uniform failure texts and never vary with the guard's verdict.
+  existing uniform failure texts and never vary with the guard's verdict:
+  neither the text nor WHETHER a call is refused depends on it, only on the
+  fail mode and the tool name.
 - **I16** `bugzilla_products` and `bug_fields` return Bugzilla instance
   metadata (products, components, versions, milestones, bug fields and
   their legal values) exactly as Bugzilla returned it to the caller's own
@@ -2127,8 +2129,9 @@ pinned by the in-crate capture test under "Testing". create_bug's single `warn` 
   passes it. Reopening either needs a new argument, not a number.
 - **Fail modes** (`fail_mode` in audit.toml): `open` keeps serving and
   accounts for the outage with an `audit_gap` record; `closed_writes_denials`
-  refuses writes and any call where the guard suppressed, denied, or
-  refused something; `closed_all` refuses every call. Unset, the mode derives
+  refuses writes and every tool that consults the guard, whatever the guard
+  decided (`UNGUARDED_READ_TOOLS` keep serving); `closed_all` refuses every
+  call. Unset, the mode derives
   from the transport: stdio → `open` (availability for a single local
   user), http → `closed_all` (accountability for a fleet). A sink
   already in failure also gates matching calls BEFORE dispatch, so an
@@ -2143,6 +2146,17 @@ pinned by the in-crate capture test under "Testing". create_bug's single `warn` 
   upstream failure and the gate refusal are byte-identical, and the
   post-dispatch swap strips a code-selected hint along with everything
   else (see "Upstream failures of the write tools").
+  WHEN a refusal happens is no more a fingerprint than its text: gating
+  `closed_writes_denials` on the guard's verdict (refuse a read only if it
+  was denied, filtered or scrubbed) was removed because a client could read
+  "something is hidden" off whether the refusal appeared, through I5, I3,
+  I14 and its own `head`/`tail` windows. The gate is a function of the fail
+  mode and the tool name, applied identically before dispatch and on the
+  response path. Every tool is gated unless it is listed in
+  `UNGUARDED_READ_TOOLS` — tools with no guard verdict to leak — and a test
+  fails for a routed tool that has no class. That a refusal appears at all
+  still shows the outage, as under `closed_all`; it does not show the guard.
+  Do not reintroduce a verdict-conditional arm.
 - **Record provenance.** `guard.policy_hash` is `sha256:<hex>` over the
   policy file bytes, so a record ties to the exact policy that produced
   it (`None` under the built-in default policy). stdio sessions are
@@ -4708,7 +4722,11 @@ wired, `server.rs` and `main.rs` are the reference.
   a 400/114 upstream is served hinted, and once the sink fails the same
   call is swapped for the bare `Failed to create a comment` with the POST
   still received, the one test that reaches the swap arm with a write
-  result (#323); the transport-derived
+  result (#323); under `closed_writes_denials`, paired calls that differ
+  only in something the guard hides (a private comment, a dropped search
+  row, a scrubbed link, a `head`/`tail` window) get the identical refusal
+  with the sink failing from the start and after a healthy handshake, and
+  every routed tool has exactly one gate class; the transport-derived
   fail-mode defaults bound to their documented wording; the params
   allowlist (free text to `_len`, 1024-char truncation of values, and
   over-cap key names RELOCATED at both levels — an end-to-end served

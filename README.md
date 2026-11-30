@@ -1002,9 +1002,12 @@ that follows recovery is what makes that loss visible.
 - **`open`** — keep serving. Lost records surface later as an `audit_gap`
   record carrying the drop count, but what was asked during the outage is
   gone. Availability over accountability.
-- **`closed_writes_denials`** — reads the guard fully allowed still proceed
-  unaudited; write tools, and any call where the guard suppressed, denied or
-  refused something, are refused until records persist again.
+- **`closed_writes_denials`** — write tools and every tool that consults the
+  guard are refused until records persist again, whatever the guard decided;
+  only tools that never consult it (`bug_url`, `mcp_server_info`,
+  `quicksearch_syntax`, `bugzilla_server_info`, `bugzilla_products`,
+  `bug_fields`) keep serving unaudited. Which calls are refused depends on the
+  tool alone, so a refusal never reveals what the guard hid.
 - **`closed_all`** — every tool call is refused, and the `initialize`
   handshake with it, until its record can be persisted. Accountability over
   availability: an unmonitored full disk takes the deployment down, since no
