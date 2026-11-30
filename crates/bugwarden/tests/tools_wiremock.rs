@@ -3027,6 +3027,338 @@ async fn created_by_me_carves_own_reports_out_for_bug_history_too() {
     );
 }
 
+// ---------- whoami count per tool (issue #451) ----------
+
+/// Mount `PUT /rest/bug/7` answering success, unbounded: under an
+/// identity policy the write tools deny before the PUT, so a strict
+/// expectation would fail the test on the verdict, not on the whoami
+/// count this test pins.
+async fn mount_put_unbounded(mock: &MockServer) {
+    Mock::given(method("PUT"))
+        .and(path("/rest/bug/7"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "bugs": [{ "id": 7 }] })))
+        .mount(mock)
+        .await;
+}
+
+/// Mount the upstream fixtures one tool call needs to run its pipeline to
+/// the end, unbounded except where noted: the whoami count is the strict
+/// `.expect` this test pins, and `mount_classify`'s own `.expect(1)` pins
+/// the classify count on the rows that use it, so every other mock answers
+/// whatever the call asks for and never fails the test on its own count.
+async fn mount_whoami_case_fixtures(mock: &MockServer, tool: &str, args: &Value) {
+    match tool {
+        "bug_info" => mount_bug_and_padding(mock, world_readable_bug(7)).await,
+        "bug_history" => {
+            mount_history_window_fixture(mock, five_history_entries()).await;
+        }
+        "bug_comments" | "summarize_bug" => {
+            mount_bug_and_padding(mock, world_readable_bug(7)).await;
+            mount_comments(mock, six_comments()).await;
+        }
+        "bugs_quicksearch" => mount_search(mock, vec![world_readable_bug(7)]).await,
+        "create_bug" => {
+            if args.get("custom_fields").is_some() {
+                mount_field_types(mock, &[("cf_regression_of", 6)]).await;
+                mount_classify(mock, world_readable_bug(8)).await;
+            }
+            // The refusal pad (id 0) and the POST, whichever path the gate
+            // takes: unbounded, so the verdict never moves this test.
+            Mock::given(method("GET"))
+                .and(path("/rest/bug"))
+                .and(query_param("id", "0"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "bugs": [] })))
+                .mount(mock)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/rest/bug"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "id": 1 })))
+                .mount(mock)
+                .await;
+        }
+        "add_attachment" => {
+            mount_classify(mock, world_readable_bug(7)).await;
+            Mock::given(method("POST"))
+                .and(path("/rest/bug/7/attachment"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "ids": [31] })))
+                .mount(mock)
+                .await;
+        }
+        "add_comment" => {
+            mount_classify(mock, world_readable_bug(7)).await;
+            Mock::given(method("POST"))
+                .and(path("/rest/bug/7/comment"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "id": 1 })))
+                .mount(mock)
+                .await;
+        }
+        "update_bug_status" => {
+            mount_classify(mock, world_readable_bug(7)).await;
+            mount_put_unbounded(mock).await;
+        }
+        "assign_bug" => {
+            mount_classify(mock, world_readable_bug(7)).await;
+            mount_put_unbounded(mock).await;
+        }
+        "update_bug_fields" => {
+            mount_classify(mock, world_readable_bug(7)).await;
+            mount_put_unbounded(mock).await;
+        }
+        "update_bug_dependencies" => {
+            mount_classify(mock, world_readable_bug(7)).await;
+            mount_put_unbounded(mock).await;
+        }
+        "add_cc_to_bug" => {
+            mount_classify(mock, world_readable_bug(7)).await;
+            mount_put_unbounded(mock).await;
+        }
+        "mark_as_duplicate" => {
+            mount_classify(mock, world_readable_bug(7)).await;
+            mount_classify(mock, world_readable_bug(8)).await;
+            mount_put_unbounded(mock).await;
+        }
+        "list_attachments" => {
+            mount_classify(mock, world_readable_bug(7)).await;
+            Mock::given(method("GET"))
+                .and(path("/rest/bug/7/attachment"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(json!({ "bugs": { "7": [] } })),
+                )
+                .mount(mock)
+                .await;
+        }
+        "download_attachment" => {
+            // The known id classifies its owning bug; any other id has
+            // no metadata, so nothing is classified but the id-0 pad —
+            // mounting the bug-7 classify here would fail the unknown-id
+            // row on its own `.expect(1)`.
+            let id = args
+                .get("attachment_id")
+                .and_then(Value::as_u64)
+                .expect("a download_attachment row names an attachment id");
+            if id == 55 {
+                mount_classify(mock, world_readable_bug(7)).await;
+                Mock::given(method("GET"))
+                    .and(path("/rest/bug/attachment/55"))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                        "attachments": { "55": {
+                            "id": 55,
+                            "bug_id": 7,
+                            "is_private": false,
+                            "size": 128,
+                            "file_name": "log.txt",
+                            "content_type": "text/plain",
+                            "data": "aGVsbG8=",
+                        } }
+                    })))
+                    .mount(mock)
+                    .await;
+            } else {
+                Mock::given(method("GET"))
+                    .and(path("/rest/bug"))
+                    .and(query_param("id", "0"))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "bugs": [] })))
+                    .mount(mock)
+                    .await;
+                // An empty envelope: the metadata fetch succeeds with no
+                // entry, so the pad — not a fetch failure — is pinned.
+                Mock::given(method("GET"))
+                    .and(path(format!("/rest/bug/attachment/{id}")))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                        "attachments": {}
+                    })))
+                    .mount(mock)
+                    .await;
+            }
+        }
+        // The non-classifying tools' upstream legs, mounted so their
+        // outcome assertion below proves the call ran (an unmounted leg
+        // would fail upstream with zero whoami either way).
+        "quicksearch_syntax" => {
+            Mock::given(method("GET"))
+                .and(path("/page.cgi"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_string("<html>quicksearch</html>"),
+                )
+                .mount(mock)
+                .await;
+        }
+        "bugzilla_server_info" => {
+            for (endpoint, body) in [
+                ("/rest/version", json!({ "version": "5.2" })),
+                ("/rest/extensions", json!({ "extensions": {} })),
+                (
+                    "/rest/time",
+                    json!({ "tz_name": "UTC", "web_time": "2026-01-01T00:00:00Z" }),
+                ),
+                ("/rest/parameters", json!({ "parameters": {} })),
+            ] {
+                Mock::given(method("GET"))
+                    .and(path(endpoint))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                    .mount(mock)
+                    .await;
+            }
+        }
+        "bugzilla_products" => {
+            Mock::given(method("GET"))
+                .and(path("/rest/product_enterable"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "ids": [] })))
+                .mount(mock)
+                .await;
+        }
+        "bug_fields" => {
+            Mock::given(method("GET"))
+                .and(path("/rest/field/bug"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "fields": [] })))
+                .mount(mock)
+                .await;
+        }
+        _ => {}
+    }
+}
+
+/// Assert the outcome on the rows the whoami count alone cannot pin.
+/// The identity-policy rows are already pinned by whoami `.expect(1)`,
+/// and the write rows by `mount_classify`'s `.expect(1)` — a param
+/// failure there costs the expected lookup and fails the test. The rows
+/// below have neither: the read tools under a policy without identity
+/// (unbounded fixtures, whoami `.expect(0)`) and the non-classifying
+/// tools (whoami `.expect(0)`) would pass vacuously on a param failure,
+/// and create_bug without targets refuses through the pad either way.
+/// So: the read tools serve under the empty policy, the non-classifying
+/// tools serve once their legs are mounted, and the target-less create
+/// answers the padded create denial.
+fn assert_case_outcome(tool: &str, policy: &str, args: &Value, result: &CallToolResult) {
+    let read_under_no_identity = policy.is_empty()
+        && matches!(
+            tool,
+            "bug_info" | "bug_history" | "bug_comments" | "bugs_quicksearch" | "summarize_bug"
+        );
+    let non_classifying = matches!(
+        tool,
+        "bug_url"
+            | "mcp_server_info"
+            | "quicksearch_syntax"
+            | "bugzilla_server_info"
+            | "bugzilla_products"
+            | "bug_fields"
+    );
+    if read_under_no_identity || non_classifying {
+        assert!(
+            !is_error(result),
+            "{tool} must serve under this policy: {}",
+            text_of(result)
+        );
+    } else if tool == "create_bug" && args.get("custom_fields").is_none() {
+        assert!(
+            is_error(result),
+            "create_bug without targets must refuse: {}",
+            text_of(result)
+        );
+        assert_eq!(
+            text_of(result),
+            CREATE_DENIAL,
+            "the refusal is the padded create denial, so the call reached the pad"
+        );
+    }
+}
+
+#[tokio::test]
+async fn whoami_count_is_one_per_classifying_call_and_zero_otherwise() {
+    // The caller identity is resolved lazily, at most once per tool call,
+    // through the per-call scope — never per classification, never for a
+    // tool that classifies nothing. The whoami mock's `.expect` is verified
+    // when the mock server drops, so each row below pins its tool's count
+    // exactly; the response itself is asserted nowhere (a refusal still
+    // costs the same lookups — that is the point).
+    let identity_discovery = format!("[global]\nallow_discovery = true\n{IDENTITY_POLICY}");
+    let mut create_with_targets = create_args("openSUSE");
+    create_with_targets["custom_fields"] = json!({ "cf_regression_of": 8 });
+    let classifying: [(&str, Value); 16] = [
+        ("bug_info", json!({ "bug_ids": [7] })),
+        ("bug_history", json!({ "id": 7 })),
+        ("bug_comments", json!({ "id": 7 })),
+        ("bugs_quicksearch", json!({ "query": "crash" })),
+        ("create_bug", create_with_targets),
+        ("add_attachment", attachment_args(7, "QUFB")),
+        ("add_comment", comment_args()),
+        (
+            "update_bug_status",
+            json!({ "bug_id": 7, "status": "RESOLVED" }),
+        ),
+        (
+            "assign_bug",
+            json!({ "bug_id": 7, "assignee": "dev@example.org" }),
+        ),
+        (
+            "update_bug_fields",
+            json!({ "bug_id": 7, "keywords_add": ["regression"] }),
+        ),
+        (
+            "update_bug_dependencies",
+            json!({ "bug_id": 7, "depends_on_remove": [7] }),
+        ),
+        (
+            "add_cc_to_bug",
+            json!({ "bug_id": 7, "cc_email": "cc@example.org" }),
+        ),
+        (
+            "mark_as_duplicate",
+            json!({ "bug_id": 7, "duplicate_of": 8 }),
+        ),
+        ("list_attachments", json!({ "bug_id": 7 })),
+        ("download_attachment", json!({ "attachment_id": 55 })),
+        ("summarize_bug", json!({ "id": 7 })),
+    ];
+    let non_classifying: [(&str, Value); 6] = [
+        ("bug_url", json!({ "bug_id": 7 })),
+        ("mcp_server_info", json!({})),
+        ("quicksearch_syntax", json!({})),
+        ("bugzilla_server_info", json!({})),
+        ("bugzilla_products", json!({})),
+        ("bug_fields", json!({})),
+    ];
+    let mut cases: Vec<(&str, Value, &str, u64)> = Vec::new();
+    // One whoami per classifying call under an identity policy.
+    for (tool, args) in &classifying {
+        cases.push((tool, args.clone(), IDENTITY_POLICY, 1));
+    }
+    // Zero under a policy that never consults identity.
+    for (tool, args) in &classifying {
+        cases.push((tool, args.clone(), "", 0));
+    }
+    // Zero for tools that classify nothing, even under an identity policy.
+    for (tool, args) in &non_classifying {
+        cases.push((tool, args.clone(), &identity_discovery, 0));
+    }
+    // create_bug resolves only for Bug ID targets: none, no lookup.
+    cases.push(("create_bug", create_args("openSUSE"), IDENTITY_POLICY, 0));
+    // download_attachment with no metadata still pays the whoami: the
+    // bug-id-0 pad classifies through the scope, so the lookup count is a
+    // function of the policy alone, never of what the metadata fetch
+    // found (I2). The fixture answers the unknown id with an empty
+    // envelope, so the pad — not a fetch failure — is what is pinned.
+    cases.push((
+        "download_attachment",
+        json!({ "attachment_id": 999 }),
+        IDENTITY_POLICY,
+        1,
+    ));
+
+    for (tool, args, policy, expected) in cases {
+        let mock = MockServer::start().await;
+        mount_whoami(&mock, "reporter@example.com", expected).await;
+        mount_whoami_case_fixtures(&mock, tool, &args).await;
+        let client = client_for(policy, &mock).await;
+        let result = call(&client, tool, args.clone()).await;
+        assert_case_outcome(tool, policy, &args, &result);
+        // The mock drops here; its whoami `.expect({expected})` is verified.
+        drop(client);
+        drop(mock);
+    }
+}
+
 /// Mount the classify fetch and id=0 padding for bug 7 plus a history
 /// endpoint serving `entries` (issue #142 windowing tests).
 async fn mount_history_window_fixture(mock: &MockServer, entries: Value) {
