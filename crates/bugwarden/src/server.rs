@@ -44,7 +44,8 @@ use crate::stdio::BoundedLines;
 use crate::tracing_fields::PARAM_VALUE_MAX_CHARS;
 
 use self::vetted::{
-    serve, serve_unvetted_documented, serve_unvetted_text_documented, update_response,
+    serve_unvetted_documented, serve_unvetted_text_documented, CommentWindow, GuardedUpdate,
+    UpdateWrite,
 };
 
 /// The MCP revisions this build actually implements, newest last.
@@ -220,12 +221,14 @@ fn note_refused(ctx: &RequestContext<RoleServer>) {
 
 /// Note Bugzilla's numeric code for a failed upstream leg. Last
 /// failure wins; a code-less failure clears, so the record omits
-/// the field rather than carrying null.
-fn note_code(ctx: &RequestContext<RoleServer>, e: &anyhow::Error) {
+/// the field rather than carrying null. Takes the cell, not the request
+/// context, so the guard pipelines — which hold the scope, not the
+/// context — can note a failure the same way.
+fn note_code(cell: Option<&AuditCell>, e: &anyhow::Error) {
     let code = e
         .downcast_ref::<bugwarden_core::client::BugzillaError>()
         .and_then(|bz| bz.code());
-    if let Some(cell) = audit_cell(ctx) {
+    if let Some(cell) = cell {
         cell.note_bugzilla_code(code);
     }
 }
@@ -301,7 +304,7 @@ fn refusal_line(tool: &str) -> String {
 /// which decides whether its error code may select a hint (DESIGN.md,
 /// "Upstream failures of the write tools").
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum UpstreamReach {
+pub(crate) enum UpstreamReach {
     /// Every field is validated against the assessed bug and the request
     /// alone.
     Assessed,
@@ -3283,6 +3286,11 @@ impl<'a> CallScope<'a> {
         self.audit.as_deref()
     }
 
+    /// The request's API key, for the pipeline write and fetch calls.
+    pub(crate) fn key(&self) -> &str {
+        self.key
+    }
+
     /// The caller identity, resolved once per call on first use.
     pub(crate) async fn caller(&self) -> Option<&str> {
         self.caller
@@ -3982,156 +3990,7 @@ impl BugWarden {
         // the link disclosure — so one verdict cannot be made with the
         // identity and another without it.
         let scope = CallScope::new(self, &key, &ctx);
-        let assessments = self.assess(&scope, &ids).await;
-
-        // Full fetch only for Read-granted ids.
-        let read_ids: Vec<u64> = ids
-            .iter()
-            .copied()
-            .filter(|id| {
-                assessments
-                    .get(id)
-                    .is_some_and(|(access, _)| access.allows(Capability::Read))
-            })
-            .collect();
-        let mut full: BTreeMap<u64, Value> = BTreeMap::new();
-        if !read_ids.is_empty() {
-            match self.bz.get_bugs(&key, &read_ids, None).await {
-                Ok(envelope) => {
-                    if let Some(arr) = envelope.get("bugs").and_then(Value::as_array) {
-                        for bug in arr {
-                            if let Some(id) = bug.get("id").and_then(Value::as_u64) {
-                                full.insert(id, bug.clone());
-                            }
-                        }
-                    }
-                }
-                Err(e) => {
-                    // Server-side only. Bugzilla's own message names the bug
-                    // and says whether it exists ("Bug #N does not exist."),
-                    // so forwarding it would hand the client the very
-                    // distinction I2 exists to erase. The ids simply stay
-                    // absent from `full` and fall to the uniform denial
-                    // below, which is also what a fetch failure should look
-                    // like (I4) — one bad body no longer voids the call.
-                    tracing::warn!(error = ?QuotedError(&e), "bug_info: body fetch failed");
-                }
-            }
-        }
-
-        // The bodies name other bugs through blocks/depends_on/dupe_of/
-        // see_also/url. Those ids come from Bugzilla, not the client, so one
-        // batched assessment covers them all; anything that fails to earn a
-        // summary is removed before the body is served (I2, and the same bar
-        // update_bug_dependencies applies before WRITING such a link).
-        let mut envelope =
-            assemble_bug_info(&self.guard, &ids, &assessments, &full, scope.caller().await);
-        // Projection is the last step before link scrubbing and serving: it
-        // runs on the bodies the guard just re-checked (I4/I8), so a field
-        // the client did not ask for is never assessed and never served —
-        // and a link field the projection drops costs no disclosure
-        // assessment below.
-        if projection.is_some() || p.detail == Some(false) {
-            if let Some(bugs) = envelope.get_mut("bugs").and_then(Value::as_array_mut) {
-                for bug in bugs.iter_mut() {
-                    if let Some(fields) = &projection {
-                        *bug = project_fields(bug, fields);
-                    } else {
-                        strip_detail_fields(bug);
-                        strip_comment_count(bug);
-                    }
-                }
-            }
-        } else if let Some(bugs) = envelope.get_mut("bugs").and_then(Value::as_array_mut) {
-            for bug in bugs.iter_mut() {
-                strip_comment_count(bug);
-            }
-        }
-        let base_url = self.bz.base_url();
-        // Only ids actually SERVED in this envelope are already answered for.
-        // A requested id that was denied must not be whitelisted: asking
-        // about a hidden bug would then reveal it through the links of one
-        // the client may read.
-        let served: BTreeSet<u64> = envelope
-            .get("bugs")
-            .and_then(Value::as_array)
-            .map(|bugs| bugs.iter().filter_map(|b| b["id"].as_u64()).collect())
-            .unwrap_or_default();
-        let named: BTreeSet<u64> = envelope
-            .get("bugs")
-            .and_then(Value::as_array)
-            .map(|bugs| {
-                bugs.iter()
-                    .flat_map(|b| Guard::linked_bug_ids(b, base_url))
-                    .filter(|id| !served.contains(id))
-                    .collect()
-            })
-            .unwrap_or_default();
-        // Always assess, even with nothing to assess: skipping the call when
-        // every link is hidden would make "no links" and "links, all hidden"
-        // cost different round trips (I2). download_attachment pads the same
-        // way.
-        let mut allowed = self
-            .guard
-            .disclosable(&self.bz, &key, &named, scope.caller().await)
-            .await;
-        allowed.extend(served);
-        if let Some(bugs) = envelope.get_mut("bugs").and_then(Value::as_array_mut) {
-            for bug in bugs.iter_mut() {
-                Guard::scrub_bug_links(bug, base_url, &allowed);
-            }
-        }
-        if let Some(cell) = scope.audit() {
-            // One record for the whole call: per-id verdicts merge worst-
-            // wins. The envelope is the truth (a re-check flip lands a
-            // granted id under `restricted`); rules come from the
-            // assessments where the variant matches the outcome. A
-            // `restricted` entry is a Denied the client was told about;
-            // the suppressed set is the scrubbed LINK ids — the ones the
-            // client cannot see at all (I14).
-            if let Some(bugs) = envelope.get("bugs").and_then(Value::as_array) {
-                for bug in bugs {
-                    let redacted = bug.get("_redacted").is_some();
-                    let verdict = if redacted {
-                        Verdict::ServedFiltered
-                    } else {
-                        Verdict::Served
-                    };
-                    let rule = bug
-                        .get("id")
-                        .and_then(Value::as_u64)
-                        .and_then(|id| assessments.get(&id));
-                    match rule {
-                        Some((Access::Granted { rule, .. }, _)) => {
-                            cell.note_verdict_rule(verdict, rule);
-                        }
-                        _ => cell.note_verdict(verdict),
-                    }
-                    if redacted {
-                        cell.note_redacted("summary_view");
-                    }
-                }
-            }
-            if let Some(restricted) = envelope.get("restricted").and_then(Value::as_array) {
-                for entry in restricted {
-                    let rule = entry
-                        .get("id")
-                        .and_then(Value::as_u64)
-                        .and_then(|id| assessments.get(&id));
-                    match rule {
-                        Some((Access::Denied { rule }, _)) => {
-                            cell.note_verdict_rule(Verdict::Denied, rule);
-                        }
-                        _ => cell.note_verdict(Verdict::Denied),
-                    }
-                }
-            }
-            let hidden_links: Vec<u64> = named.difference(&allowed).copied().collect();
-            if !hidden_links.is_empty() {
-                cell.note_suppressed(hidden_links);
-            }
-        }
-        Ok(ok_json(envelope))
+        Ok(self.serve_bugs(&scope, &ids, &projection, p.detail).await)
     }
 
     #[tool(
@@ -4146,72 +4005,9 @@ impl BugWarden {
         tracing::info!(id = p.id, new_since = ?p.new_since, head = ?p.head, tail = ?p.tail, "tool: bug_history");
         let key = self.api_key(&ctx)?;
         let scope = CallScope::new(self, &key, &ctx);
-        if let Some(denied) = self.deny_unless(&scope, p.id, Capability::History).await {
-            return Ok(denied);
-        }
-        match self.bz.bug_history(&key, p.id, p.new_since).await {
-            Ok(history) => {
-                // Dependency, duplicate and see_also changes carry the ids of
-                // OTHER bugs in their added/removed values, so history is a
-                // way to read out the existence of bugs the policy hides.
-                let base_url = self.bz.base_url();
-                // So does a Bug ID custom field. Which cf_ fields are of that
-                // kind is learned by name, cache first, and only when the
-                // history names some; a lookup failure reads as Unknown and
-                // fails closed.
-                let custom = Guard::history_custom_fields(&history);
-                let kinds = if custom.is_empty() {
-                    BTreeMap::new()
-                } else {
-                    self.fields.kinds(&self.bz, &key, &custom).await
-                };
-                let named = Guard::history_bug_ids(&history, base_url, &kinds);
-                let disclosable = self
-                    .guard
-                    .disclosable(&self.bz, &key, &named, scope.caller().await)
-                    .await;
-                if let Some(cell) = scope.audit() {
-                    let hidden: Vec<u64> = named.difference(&disclosable).copied().collect();
-                    if !hidden.is_empty() {
-                        cell.note_suppressed(hidden);
-                    }
-                }
-                let scrubbed = Guard::scrub_history(history, base_url, &disclosable, &kinds);
-                if p.head.is_none() && p.tail.is_none() {
-                    return Ok(ok_json(scrubbed));
-                }
-                // The window closes over the scrubbed list (I14), so a
-                // dropped entry consumes no slot and names nothing.
-                let entries = match scrubbed {
-                    Value::Array(entries) => entries,
-                    // A non-array history from upstream is served unchanged:
-                    // a presentation control must not drop an odd shape.
-                    other => return Ok(serve_unvetted_documented(
-                        "bug_history: non-array history served unscrubbed (documented exception)",
-                        other,
-                    )),
-                };
-                let (shown, omitted) = window_list(entries, p.head, p.tail);
-                if omitted > 0 {
-                    if let Some(cell) = scope.audit() {
-                        cell.note_redacted_client_window("history_window");
-                    }
-                }
-                let shown_len = shown.len();
-                Ok(ok_json(json!({
-                    "history": shown,
-                    "truncation": {
-                        "omitted_entries": omitted,
-                        "shown_entries": shown_len,
-                    },
-                })))
-            }
-            Err(e) => {
-                note_code(&ctx, &e);
-                tracing::warn!(id = p.id, error = ?QuotedError(&e), "bug_history: fetch failed");
-                Ok(err_text("Failed to fetch bug history"))
-            }
-        }
+        Ok(self
+            .serve_history(&scope, p.id, p.new_since, p.head, p.tail)
+            .await)
     }
 
     #[tool(
@@ -4231,76 +4027,19 @@ impl BugWarden {
         );
         let key = self.api_key(&ctx)?;
         let scope = CallScope::new(self, &key, &ctx);
-        if let Some(denied) = self.deny_unless(&scope, p.id, Capability::Comments).await {
-            return Ok(denied);
-        }
-        match self.bz.bug_comments(&key, p.id, p.new_since).await {
-            Ok(comments) => {
-                let total = comments.len();
-                let filtered = self.guard.filter_comments(comments, p.include_private);
-                // Bugzilla writes "*** Bug N has been marked as a duplicate
-                // of this bug ***" itself, so a hidden bug can name itself in
-                // the comments of one the client may read (I2).
-                // LOAD-BEARING: harvest from the FILTERED list, never the raw
-                // one. A dropped private comment is already counted id-less
-                // below; naming its marker id too would put one comment in
-                // both tallies, which the record ships as two disjoint
-                // fields for a reader to add (#68).
-                let named = Guard::duplicate_marker_ids(&filtered);
-                let disclosable = self
-                    .guard
-                    .disclosable(&self.bz, &key, &named, scope.caller().await)
-                    .await;
-                if let Some(cell) = scope.audit() {
-                    // Dropped private comments have no bug id: count only.
-                    // Scrubbed duplicate-marker ids are the hidden bugs.
-                    cell.note_suppressed_count((total - filtered.len()) as u64);
-                    let hidden: Vec<u64> = named.difference(&disclosable).copied().collect();
-                    if !hidden.is_empty() {
-                        cell.note_suppressed(hidden);
-                    }
-                }
-                let scrubbed = Guard::scrub_duplicate_markers(filtered, &disclosable);
-                // Windowing runs LAST, on the post-filter, post-scrub list
-                // (I5/I14): omitted_comments counts only comments the client
-                // may see, so it can never leak that a private comment
-                // exists. Without any windowing param the response stays the
-                // bare array it always was.
-                let windowing =
-                    p.head.is_some() || p.tail.is_some() || p.max_comment_chars.is_some();
-                if !windowing {
-                    return Ok(ok_json(Value::Array(scrubbed)));
-                }
-                let (mut comments, omitted) = if p.head.is_some() || p.tail.is_some() {
-                    window_list(scrubbed, p.head, p.tail)
-                } else {
-                    // max_comment_chars alone caps texts; it does not
-                    // open a window.
-                    (scrubbed, 0)
-                };
-                let capped = p
-                    .max_comment_chars
-                    .is_some_and(|cap| cap_comment_text(&mut comments, cap));
-                if omitted > 0 || capped {
-                    if let Some(cell) = scope.audit() {
-                        cell.note_redacted_client_window("comments_window");
-                    }
-                }
-                let shown = comments.len();
-                Ok(ok_json(json!({
-                    "comments": comments,
-                    "truncation": {
-                        "omitted_comments": omitted,
-                        "shown_comments": shown,
-                    },
-                })))
-            }
-            Err(e) => {
-                note_code(&ctx, &e);
-                tracing::warn!(id = p.id, error = ?QuotedError(&e), "bug_comments: fetch failed");
-                Ok(err_text("Failed to fetch bug comments"))
-            }
-        }
+        Ok(self
+            .serve_comments(
+                &scope,
+                p.id,
+                p.include_private,
+                p.new_since,
+                CommentWindow {
+                    head: p.head,
+                    tail: p.tail,
+                    max_comment_chars: p.max_comment_chars,
+                },
+            )
+            .await)
     }
 
     #[tool(
@@ -4389,7 +4128,7 @@ impl BugWarden {
             Ok(window) => window,
             // Uniform: a failing search never says which bug or why (I2).
             Err(e) => {
-                note_code(&ctx, &e);
+                note_code(scope.audit(), &e);
                 tracing::warn!(error = ?QuotedError(&e), "bugs_quicksearch: upstream search failed");
                 return Ok(err_text("Search failed"));
             }
@@ -4595,7 +4334,7 @@ impl BugWarden {
                 // Uniform with the policy refusal above (see that comment);
                 // Bugzilla's message is logged server-side only — it can say
                 // whether a product or component exists.
-                note_code(&ctx, &e);
+                note_code(scope.audit(), &e);
                 tracing::warn!(error = ?QuotedError(&e), "create_bug: upstream refused");
                 Ok(err_text(Guard::create_denial()))
             }
@@ -4656,7 +4395,7 @@ impl BugWarden {
                 v,
             )),
             Err(e) => {
-                note_code(&ctx, &e);
+                note_code(scope.audit(), &e);
                 tracing::warn!(bug_id = p.bug_id, error = ?QuotedError(&e), "add_attachment: upstream refused");
                 Ok(err_text("Failed to add attachment"))
             }
@@ -4685,31 +4424,26 @@ impl BugWarden {
         );
         let key = self.api_key(&ctx)?;
         let scope = CallScope::new(self, &key, &ctx);
-        if let Some(denied) = self
-            .deny_unless(&scope, p.bug_id, Capability::Comment)
-            .await
-        {
-            return Ok(denied);
-        }
-        match self
-            .bz
-            .add_comment(&key, p.bug_id, &p.comment, p.is_private)
-            .await
-        {
-            Ok(result) => Ok(serve(update_response(
-                result,
-                self.bz.base_url(),
-                &[p.bug_id],
-                &BTreeMap::new(),
-            ))),
-            Err(e) => Ok(upstream_refusal(
-                "add_comment",
-                p.bug_id,
-                UpstreamReach::Assessed,
-                &e,
-                scope.audit(),
-            )),
-        }
+        Ok(self
+            .guarded_update(
+                &scope,
+                GuardedUpdate {
+                    tool: "add_comment",
+                    bug_id: p.bug_id,
+                    cap: Capability::Comment,
+                    targets: &[],
+                    write: UpdateWrite::AddComment {
+                        comment: p.comment,
+                        is_private: p.is_private,
+                    },
+                    reach: UpstreamReach::Assessed,
+                    kinds: &BTreeMap::new(),
+                    after_cap: None,
+                    pre_write: None,
+                    target_denied_log: None,
+                },
+            )
+            .await)
     }
 
     #[tool(
@@ -4734,37 +4468,30 @@ impl BugWarden {
         );
         let key = self.api_key(&ctx)?;
         let scope = CallScope::new(self, &key, &ctx);
-        if let Some(denied) = self.deny_unless(&scope, p.bug_id, Capability::Status).await {
-            return Ok(denied);
-        }
-
         let mut payload = serde_json::Map::new();
         payload.insert("status".to_string(), json!(p.status));
         if let Some(resolution) = p.resolution.as_deref().filter(|r| !r.is_empty()) {
             payload.insert("resolution".to_string(), json!(resolution));
         }
         attach_comment(&mut payload, &p.comment);
-
         let reach = payload_reach(&payload);
-        match self
-            .bz
-            .update_bug(&key, p.bug_id, Value::Object(payload))
-            .await
-        {
-            Ok(result) => Ok(serve(update_response(
-                result,
-                self.bz.base_url(),
-                &[p.bug_id],
-                &BTreeMap::new(),
-            ))),
-            Err(e) => Ok(upstream_refusal(
-                "update_bug_status",
-                p.bug_id,
-                reach,
-                &e,
-                scope.audit(),
-            )),
-        }
+        Ok(self
+            .guarded_update(
+                &scope,
+                GuardedUpdate {
+                    tool: "update_bug_status",
+                    bug_id: p.bug_id,
+                    cap: Capability::Status,
+                    targets: &[],
+                    write: UpdateWrite::UpdateBug(Value::Object(payload)),
+                    reach,
+                    kinds: &BTreeMap::new(),
+                    after_cap: None,
+                    pre_write: None,
+                    target_denied_log: None,
+                },
+            )
+            .await)
     }
 
     #[tool(
@@ -4788,32 +4515,27 @@ impl BugWarden {
         );
         let key = self.api_key(&ctx)?;
         let scope = CallScope::new(self, &key, &ctx);
-        if let Some(denied) = self.deny_unless(&scope, p.bug_id, Capability::Assign).await {
-            return Ok(denied);
-        }
         let mut payload = serde_json::Map::new();
         payload.insert("assigned_to".to_string(), json!(p.assignee));
         attach_comment(&mut payload, &p.comment);
         let reach = payload_reach(&payload);
-        match self
-            .bz
-            .update_bug(&key, p.bug_id, Value::Object(payload))
-            .await
-        {
-            Ok(result) => Ok(serve(update_response(
-                result,
-                self.bz.base_url(),
-                &[p.bug_id],
-                &BTreeMap::new(),
-            ))),
-            Err(e) => Ok(upstream_refusal(
-                "assign_bug",
-                p.bug_id,
-                reach,
-                &e,
-                scope.audit(),
-            )),
-        }
+        Ok(self
+            .guarded_update(
+                &scope,
+                GuardedUpdate {
+                    tool: "assign_bug",
+                    bug_id: p.bug_id,
+                    cap: Capability::Assign,
+                    targets: &[],
+                    write: UpdateWrite::UpdateBug(Value::Object(payload)),
+                    reach,
+                    kinds: &BTreeMap::new(),
+                    after_cap: None,
+                    pre_write: None,
+                    target_denied_log: None,
+                },
+            )
+            .await)
     }
 
     #[tool(
@@ -4949,63 +4671,31 @@ impl BugWarden {
         let mut seen = BTreeSet::new();
         ids.retain(|id| seen.insert(*id));
         let scope = CallScope::new(self, &key, &ctx);
-        let cell = scope.audit();
-        let assessments = self.assess(&scope, &ids).await;
-        let note = |id: u64, verdict: Verdict| {
-            if let Some(cell) = &cell {
-                match assessments.get(&id) {
-                    Some((access, _)) => cell.note_verdict_rule(verdict, access_rule(access)),
-                    None => cell.note_verdict(verdict),
-                }
-            }
-        };
-        let fields_ok = assessments
-            .get(&p.bug_id)
-            .is_some_and(|(access, _)| access.allows(Capability::Fields));
-        if !fields_ok {
-            tracing::info!(bug_id = p.bug_id, "guard denied operation");
-            note(p.bug_id, Verdict::Denied);
-            return Ok(err_text(Guard::denial(p.bug_id)));
-        }
-        if let Some(field) = unassessable {
-            note_refused(&ctx);
-            return Ok(err_text(format!(
+        let targets: Vec<u64> = ids.iter().copied().filter(|id| *id != p.bug_id).collect();
+        let after_cap = unassessable.map(|field| {
+            err_text(format!(
                 "Custom field '{field}' may hold a bug id: give a numeric bug id, \
                  or an empty value to clear it"
-            )));
-        }
-        for &id in ids.iter().filter(|&&id| id != p.bug_id) {
-            let target_ok = assessments
-                .get(&id)
-                .is_some_and(|(access, _)| access.allows(Capability::Summary));
-            if !target_ok {
-                tracing::info!(bug_id = id, "guard denied link target");
-                note(id, Verdict::Denied);
-                return Ok(err_text(Guard::denial(id)));
-            }
-        }
-        note(p.bug_id, Verdict::Served);
-
+            ))
+        });
         let reach = payload_reach(&payload);
-        match self
-            .bz
-            .update_bug(&key, p.bug_id, Value::Object(payload))
-            .await
-        {
-            Ok(result) => Ok(serve(update_response(
-                result,
-                self.bz.base_url(),
-                &ids,
-                &kinds,
-            ))),
-            Err(e) => Ok(upstream_refusal(
-                "update_bug_fields",
-                p.bug_id,
-                reach,
-                &e,
-                scope.audit(),
-            )),
-        }
+        Ok(self
+            .guarded_update(
+                &scope,
+                GuardedUpdate {
+                    tool: "update_bug_fields",
+                    bug_id: p.bug_id,
+                    cap: Capability::Fields,
+                    targets: &targets,
+                    write: UpdateWrite::UpdateBug(Value::Object(payload)),
+                    reach,
+                    kinds: &kinds,
+                    after_cap,
+                    pre_write: None,
+                    target_denied_log: Some("guard denied link target"),
+                },
+            )
+            .await)
     }
 
     #[tool(
@@ -5082,73 +4772,40 @@ impl BugWarden {
 
         let key = self.api_key(&ctx)?;
         let scope = CallScope::new(self, &key, &ctx);
-        let cell = scope.audit();
-        let assessments = self.assess(&scope, &ids).await;
-        let note = |id: u64, verdict: Verdict| {
-            if let Some(cell) = &cell {
-                match assessments.get(&id) {
-                    Some((access, _)) => cell.note_verdict_rule(verdict, access_rule(access)),
-                    None => cell.note_verdict(verdict),
-                }
-            }
-        };
-        let deps_ok = assessments
-            .get(&p.bug_id)
-            .is_some_and(|(access, _)| access.allows(Capability::Deps));
-        if !deps_ok {
-            tracing::info!(bug_id = p.bug_id, "guard denied operation");
-            note(p.bug_id, Verdict::Denied);
-            return Ok(err_text(Guard::denial(p.bug_id)));
-        }
-        for &id in ids.iter().filter(|&&id| id != p.bug_id) {
-            let target_ok = assessments
-                .get(&id)
-                .is_some_and(|(access, _)| access.allows(Capability::Summary));
-            if !target_ok {
-                tracing::info!(bug_id = id, "guard denied dependency target");
-                note(id, Verdict::Denied);
-                return Ok(err_text(Guard::denial(id)));
-            }
-        }
-        // A bug adding itself as a dependency is refused
-        // here, after the denials and before the PUT: the loop
-        // codes can name a hidden bug, so they carry no hint,
-        // while this text is read off the request alone.
-        // A remove naming itself only clears a link, so it
-        // passes through to the PUT.
+        let targets: Vec<u64> = ids.iter().copied().filter(|id| *id != p.bug_id).collect();
+        // A bug adding itself as a dependency is refused after the denials
+        // and before the PUT, as the pre_write refusal below: the loop
+        // codes can name a hidden bug, so they carry no hint, while this
+        // text is read off the request alone. A remove naming itself only
+        // clears a link, so it passes through to the PUT.
         let self_linked = [&p.blocks_add, &p.depends_on_add]
             .into_iter()
             .flatten()
             .flatten()
             .any(|id| *id == p.bug_id);
-        if self_linked {
-            note_refused(&ctx);
-            return Ok(err_text(format!(
+        let pre_write = self_linked.then(|| {
+            err_text(format!(
                 "A bug cannot depend on itself: remove {} from the dependency lists",
                 p.bug_id
-            )));
-        }
-        note(p.bug_id, Verdict::Served);
-
-        match self
-            .bz
-            .update_bug(&key, p.bug_id, Value::Object(payload))
-            .await
-        {
-            Ok(result) => Ok(serve(update_response(
-                result,
-                self.bz.base_url(),
-                &ids,
-                &BTreeMap::new(),
-            ))),
-            Err(e) => Ok(upstream_refusal(
-                "update_bug_dependencies",
-                p.bug_id,
-                UpstreamReach::Unassessed,
-                &e,
-                scope.audit(),
-            )),
-        }
+            ))
+        });
+        Ok(self
+            .guarded_update(
+                &scope,
+                GuardedUpdate {
+                    tool: "update_bug_dependencies",
+                    bug_id: p.bug_id,
+                    cap: Capability::Deps,
+                    targets: &targets,
+                    write: UpdateWrite::UpdateBug(Value::Object(payload)),
+                    reach: UpstreamReach::Unassessed,
+                    kinds: &BTreeMap::new(),
+                    after_cap: None,
+                    pre_write,
+                    target_denied_log: Some("guard denied dependency target"),
+                },
+            )
+            .await)
     }
 
     #[tool(
@@ -5172,31 +4829,26 @@ impl BugWarden {
         );
         let key = self.api_key(&ctx)?;
         let scope = CallScope::new(self, &key, &ctx);
-        if let Some(denied) = self.deny_unless(&scope, p.bug_id, Capability::Cc).await {
-            return Ok(denied);
-        }
         let mut payload = serde_json::Map::new();
         payload.insert("cc".to_string(), json!({ "add": [p.cc_email] }));
         let reach = payload_reach(&payload);
-        match self
-            .bz
-            .update_bug(&key, p.bug_id, Value::Object(payload))
-            .await
-        {
-            Ok(result) => Ok(serve(update_response(
-                result,
-                self.bz.base_url(),
-                &[p.bug_id],
-                &BTreeMap::new(),
-            ))),
-            Err(e) => Ok(upstream_refusal(
-                "add_cc_to_bug",
-                p.bug_id,
-                reach,
-                &e,
-                scope.audit(),
-            )),
-        }
+        Ok(self
+            .guarded_update(
+                &scope,
+                GuardedUpdate {
+                    tool: "add_cc_to_bug",
+                    bug_id: p.bug_id,
+                    cap: Capability::Cc,
+                    targets: &[],
+                    write: UpdateWrite::UpdateBug(Value::Object(payload)),
+                    reach,
+                    kinds: &BTreeMap::new(),
+                    after_cap: None,
+                    pre_write: None,
+                    target_denied_log: None,
+                },
+            )
+            .await)
     }
 
     #[tool(
@@ -5221,46 +4873,13 @@ impl BugWarden {
         let key = self.api_key(&ctx)?;
 
         // I11: `status` on bug_id AND at least `summary` on duplicate_of.
-        let ids = if p.bug_id == p.duplicate_of {
-            vec![p.bug_id]
-        } else {
-            vec![p.bug_id, p.duplicate_of]
-        };
         let scope = CallScope::new(self, &key, &ctx);
-        let cell = scope.audit();
-        let assessments = self.assess(&scope, &ids).await;
-        let note = |id: u64, verdict: Verdict| {
-            if let Some(cell) = &cell {
-                match assessments.get(&id) {
-                    Some((access, _)) => cell.note_verdict_rule(verdict, access_rule(access)),
-                    None => cell.note_verdict(verdict),
-                }
-            }
-        };
-        let status_ok = assessments
-            .get(&p.bug_id)
-            .is_some_and(|(access, _)| access.allows(Capability::Status));
-        if !status_ok {
-            note(p.bug_id, Verdict::Denied);
-            return Ok(err_text(Guard::denial(p.bug_id)));
-        }
-        let duplicate_ok = assessments
-            .get(&p.duplicate_of)
-            .is_some_and(|(access, _)| access.allows(Capability::Summary));
-        if !duplicate_ok {
-            note(p.duplicate_of, Verdict::Denied);
-            return Ok(err_text(Guard::denial(p.duplicate_of)));
-        }
-        // A bug marked as its own duplicate is refused here,
-        // after the denials and before the PUT, for the same
-        // reason as a self-dependency: the duplicate loop code
-        // can name a hidden bug and so carries no hint.
-        if p.bug_id == p.duplicate_of {
-            note_refused(&ctx);
-            return Ok(err_text("A bug cannot be a duplicate of itself"));
-        }
-        note(p.bug_id, Verdict::Served);
-
+        // A bug marked as its own duplicate is refused after the denials
+        // and before the PUT, as the pre_write refusal below, for the same
+        // reason as a self-dependency: the duplicate loop code can name a
+        // hidden bug and so carries no hint.
+        let pre_write =
+            (p.bug_id == p.duplicate_of).then(|| err_text("A bug cannot be a duplicate of itself"));
         let comment = if p.comment.is_empty() {
             format!("Marking as duplicate of bug {}", p.duplicate_of)
         } else {
@@ -5271,26 +4890,23 @@ impl BugWarden {
         let mut payload = serde_json::Map::new();
         payload.insert("dupe_of".to_string(), json!(p.duplicate_of));
         attach_comment(&mut payload, &comment);
-
-        match self
-            .bz
-            .update_bug(&key, p.bug_id, Value::Object(payload))
-            .await
-        {
-            Ok(result) => Ok(serve(update_response(
-                result,
-                self.bz.base_url(),
-                &ids,
-                &BTreeMap::new(),
-            ))),
-            Err(e) => Ok(upstream_refusal(
-                "mark_as_duplicate",
-                p.bug_id,
-                UpstreamReach::Unassessed,
-                &e,
-                scope.audit(),
-            )),
-        }
+        Ok(self
+            .guarded_update(
+                &scope,
+                GuardedUpdate {
+                    tool: "mark_as_duplicate",
+                    bug_id: p.bug_id,
+                    cap: Capability::Status,
+                    targets: &[p.duplicate_of],
+                    write: UpdateWrite::UpdateBug(Value::Object(payload)),
+                    reach: UpstreamReach::Unassessed,
+                    kinds: &BTreeMap::new(),
+                    after_cap: None,
+                    pre_write,
+                    target_denied_log: None,
+                },
+            )
+            .await)
     }
 
     #[tool(
@@ -5592,7 +5208,7 @@ impl BugWarden {
             // The failed legs already logged themselves inside the
             // client; this names only the fixed line.
             Err(e) => {
-                note_code(&ctx, &e);
+                note_code(audit_cell(&ctx).as_deref(), &e);
                 Ok(err_text(refusal_line("bugzilla_server_info")))
             }
         }
@@ -5791,47 +5407,7 @@ impl BugWarden {
         tracing::info!(id = p.id, "tool: summarize_bug");
         let key = self.api_key(&ctx)?;
         let scope = CallScope::new(self, &key, &ctx);
-        if let Some(denied) = self.deny_unless(&scope, p.id, Capability::Comments).await {
-            return Ok(denied);
-        }
-        let comments = match self.bz.bug_comments(&key, p.id, None).await {
-            Ok(comments) => comments,
-            Err(e) => return Ok(read_refusal("summarize_bug", &e, scope.audit())),
-        };
-        let total = comments.len();
-        let comments = self.guard.filter_comments(comments, false);
-        // Same scrub as bug_comments: otherwise a client that would be
-        // scrubbed there just asks for a summary instead (I14).
-        // LOAD-BEARING, as in bug_comments: `comments` is already the
-        // FILTERED list here. Harvesting marker ids from the pre-filter one
-        // would count a dropped private comment in both tallies, which the
-        // record ships as two disjoint fields for a reader to add (#68).
-        let named = Guard::duplicate_marker_ids(&comments);
-        let disclosable = self
-            .guard
-            .disclosable(&self.bz, &key, &named, scope.caller().await)
-            .await;
-        if let Some(cell) = scope.audit() {
-            cell.note_suppressed_count((total - comments.len()) as u64);
-            let hidden: Vec<u64> = named.difference(&disclosable).copied().collect();
-            if !hidden.is_empty() {
-                cell.note_suppressed(hidden);
-            }
-        }
-        let comments = Guard::scrub_duplicate_markers(comments, &disclosable);
-        let comments_json = serde_json::to_string(&comments).unwrap_or_else(|_| "[]".to_string());
-        let prompt = format!(
-            "You are an expert in summarizing bugzilla comments.\n\
-             Rules to follow:\n\
-             - Summary must be well structured & eye catching\n\
-             - Mention usernames & dates wherever relevant.\n\
-             - date field must be in human readable format\n\
-             - Usernames must be bold italic (***username***) dates must be bold (**date**)\n\
-             \n\
-             Comments Data:\n\
-             {comments_json}"
-        );
-        Ok(CallToolResult::success(vec![ContentBlock::text(prompt)]))
+        Ok(self.serve_comment_summary(&scope, p.id).await)
     }
 }
 
