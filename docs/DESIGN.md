@@ -1390,11 +1390,12 @@ One row per tool: its guard steps in the order the handler runs them, and
 its upstream request-count formula. This table is the binding contract for
 the pipelines: the shared guard functions and vetted types that implement
 them must preserve both the step order and the count on every path. `N` counts upstream Bugzilla requests only. The caller identity is
-threaded through a per-call `CallScope` (binary crate, #451): built once
-per tool call, holding the API key and a lazily filled caller
+threaded through a per-call `CallScope`: built once per tool call,
+holding the API key, a lazily filled caller
 (`tokio::sync::OnceCell`, filled by `Guard::resolve_caller` on the call's
-first classification), so a tool that classifies nothing makes no identity
-lookup and a tool that classifies many times still makes exactly one. The
+first classification) and the request's audit cell, so a tool that
+classifies nothing makes no identity lookup and a tool that classifies
+many times still makes exactly one. The
 create_bug refusal pad uses `assess_pad`, which classifies bug id 0 with
 no caller and never touches the cell.
 
