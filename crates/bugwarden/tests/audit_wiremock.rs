@@ -486,6 +486,12 @@ async fn refusal_paths_write_exactly_one_record_each() {
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "bugs": [secret] })))
         .mount(&mock)
         .await;
+    Mock::given(method("GET"))
+        .and(path("/rest/bug"))
+        .and(query_param("id", "7"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "bugs": [world_bug(7)] })))
+        .mount(&mock)
+        .await;
     let audited = audited_client_for(policy, &mock, "test-key").await;
 
     let mut expected = 1; // initialize
@@ -574,6 +580,20 @@ async fn refusal_paths_write_exactly_one_record_each() {
         Some("hide-secret"),
         2,
     );
+
+    // A pipeline pre-write refusal (mark_as_duplicate of itself) records
+    // Refused with no rule: the guard assessed the bug (one classify) and
+    // the refusal is read off the request alone, so no rule decided it.
+    // cargo-mutants reaches this hole by replacing the pipeline's
+    // note_refused with a no-op, which leaves the call verdict-less.
+    let refused = call(
+        &audited.client,
+        "mark_as_duplicate",
+        json!({ "bug_id": 7, "duplicate_of": 7 }),
+    )
+    .await;
+    assert_eq!(refused.is_error, Some(true));
+    check(read_events(&audited.audit_path), Verdict::Refused, None, 1);
 }
 
 #[tokio::test]

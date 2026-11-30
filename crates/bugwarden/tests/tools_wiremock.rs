@@ -3263,6 +3263,16 @@ fn assert_case_outcome(tool: &str, policy: &str, args: &Value, result: &CallTool
             "{tool} must serve under this policy: {}",
             text_of(result)
         );
+        // quicksearch_syntax serves the documentation page it fetched: an
+        // empty result is not a serve. The mounted page body names itself,
+        // so pinning its text pins the serve.
+        if tool == "quicksearch_syntax" {
+            assert!(
+                text_of(result).contains("quicksearch"),
+                "quicksearch_syntax must serve the fetched documentation page: {}",
+                text_of(result)
+            );
+        }
     } else if tool == "create_bug" && args.get("custom_fields").is_none() {
         assert!(
             is_error(result),
