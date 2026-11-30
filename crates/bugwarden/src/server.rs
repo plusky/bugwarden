@@ -6,6 +6,8 @@
 //! nothing). Denials use the uniform text from `Guard::denial` only, so a
 //! policy-denied bug and a nonexistent bug are indistinguishable (I2).
 
+mod vetted;
+
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -40,6 +42,10 @@ use crate::config::{Cli, KeyCustody, Transport};
 use crate::http_auth::{self, Scope};
 use crate::stdio::BoundedLines;
 use crate::tracing_fields::PARAM_VALUE_MAX_CHARS;
+
+use self::vetted::{
+    serve, serve_unvetted_documented, serve_unvetted_text_documented, update_response,
+};
 
 /// The MCP revisions this build actually implements, newest last.
 ///
@@ -177,23 +183,6 @@ fn ok_json(value: Value) -> CallToolResult {
 /// Tool-level failure: error result with a text block (NOT a protocol error).
 fn err_text(msg: impl Into<String>) -> CallToolResult {
     CallToolResult::error(vec![ContentBlock::text(msg.into())])
-}
-
-/// Serve a `Bug.update` result naming no bug but those in `assessed`,
-/// the ids this call checked. Any other id is blanked with no request
-/// and no policy lookup, so the bytes cannot tell a hidden bug from a
-/// visible one. `kinds` judges `cf_` changes as the call already learned
-/// them; a field of unknown kind is split like a list, the most
-/// restrictive reading.
-fn update_response(
-    mut result: Value,
-    base_url: &str,
-    assessed: &[u64],
-    kinds: &BTreeMap<String, CustomFieldKind>,
-) -> CallToolResult {
-    let nameable: BTreeSet<u64> = assessed.iter().copied().collect();
-    Guard::scrub_update_changes(&mut result, base_url, &nameable, kinds);
-    ok_json(result)
 }
 
 fn action_name(action: Action) -> &'static str {
@@ -4197,7 +4186,10 @@ impl BugWarden {
                     Value::Array(entries) => entries,
                     // A non-array history from upstream is served unchanged:
                     // a presentation control must not drop an odd shape.
-                    other => return Ok(ok_json(other)),
+                    other => return Ok(serve_unvetted_documented(
+                        "bug_history: non-array history served unscrubbed (documented exception)",
+                        other,
+                    )),
                 };
                 let (shown, omitted) = window_list(entries, p.head, p.tail);
                 if omitted > 0 {
@@ -4595,7 +4587,10 @@ impl BugWarden {
         }
 
         match self.bz.create_bug(&key, payload).await {
-            Ok(v) => Ok(ok_json(v)),
+            Ok(v) => Ok(serve_unvetted_documented(
+                "create_bug: new bug id only, no bug data",
+                v,
+            )),
             Err(e) => {
                 // Uniform with the policy refusal above (see that comment);
                 // Bugzilla's message is logged server-side only — it can say
@@ -4656,7 +4651,10 @@ impl BugWarden {
         let payload = Value::Object(payload);
 
         match self.bz.add_attachment(&key, p.bug_id, payload).await {
-            Ok(v) => Ok(ok_json(v)),
+            Ok(v) => Ok(serve_unvetted_documented(
+                "add_attachment: attachment ids only, no bug data",
+                v,
+            )),
             Err(e) => {
                 note_code(&ctx, &e);
                 tracing::warn!(bug_id = p.bug_id, error = ?QuotedError(&e), "add_attachment: upstream refused");
@@ -4698,12 +4696,12 @@ impl BugWarden {
             .add_comment(&key, p.bug_id, &p.comment, p.is_private)
             .await
         {
-            Ok(result) => Ok(update_response(
+            Ok(result) => Ok(serve(update_response(
                 result,
                 self.bz.base_url(),
                 &[p.bug_id],
                 &BTreeMap::new(),
-            )),
+            ))),
             Err(e) => Ok(upstream_refusal(
                 "add_comment",
                 p.bug_id,
@@ -4753,12 +4751,12 @@ impl BugWarden {
             .update_bug(&key, p.bug_id, Value::Object(payload))
             .await
         {
-            Ok(result) => Ok(update_response(
+            Ok(result) => Ok(serve(update_response(
                 result,
                 self.bz.base_url(),
                 &[p.bug_id],
                 &BTreeMap::new(),
-            )),
+            ))),
             Err(e) => Ok(upstream_refusal(
                 "update_bug_status",
                 p.bug_id,
@@ -4802,12 +4800,12 @@ impl BugWarden {
             .update_bug(&key, p.bug_id, Value::Object(payload))
             .await
         {
-            Ok(result) => Ok(update_response(
+            Ok(result) => Ok(serve(update_response(
                 result,
                 self.bz.base_url(),
                 &[p.bug_id],
                 &BTreeMap::new(),
-            )),
+            ))),
             Err(e) => Ok(upstream_refusal(
                 "assign_bug",
                 p.bug_id,
@@ -4994,7 +4992,12 @@ impl BugWarden {
             .update_bug(&key, p.bug_id, Value::Object(payload))
             .await
         {
-            Ok(result) => Ok(update_response(result, self.bz.base_url(), &ids, &kinds)),
+            Ok(result) => Ok(serve(update_response(
+                result,
+                self.bz.base_url(),
+                &ids,
+                &kinds,
+            ))),
             Err(e) => Ok(upstream_refusal(
                 "update_bug_fields",
                 p.bug_id,
@@ -5132,12 +5135,12 @@ impl BugWarden {
             .update_bug(&key, p.bug_id, Value::Object(payload))
             .await
         {
-            Ok(result) => Ok(update_response(
+            Ok(result) => Ok(serve(update_response(
                 result,
                 self.bz.base_url(),
                 &ids,
                 &BTreeMap::new(),
-            )),
+            ))),
             Err(e) => Ok(upstream_refusal(
                 "update_bug_dependencies",
                 p.bug_id,
@@ -5180,12 +5183,12 @@ impl BugWarden {
             .update_bug(&key, p.bug_id, Value::Object(payload))
             .await
         {
-            Ok(result) => Ok(update_response(
+            Ok(result) => Ok(serve(update_response(
                 result,
                 self.bz.base_url(),
                 &[p.bug_id],
                 &BTreeMap::new(),
-            )),
+            ))),
             Err(e) => Ok(upstream_refusal(
                 "add_cc_to_bug",
                 p.bug_id,
@@ -5274,12 +5277,12 @@ impl BugWarden {
             .update_bug(&key, p.bug_id, Value::Object(payload))
             .await
         {
-            Ok(result) => Ok(update_response(
+            Ok(result) => Ok(serve(update_response(
                 result,
                 self.bz.base_url(),
                 &ids,
                 &BTreeMap::new(),
-            )),
+            ))),
             Err(e) => Ok(upstream_refusal(
                 "mark_as_duplicate",
                 p.bug_id,
@@ -5565,7 +5568,10 @@ impl BugWarden {
         tracing::info!(bug_id = p.bug_id, "tool: bug_url");
         // I8 exception: computes a URL string locally, contacts nothing.
         let url = format!("{}/show_bug.cgi?id={}", self.bz.base_url(), p.bug_id);
-        Ok(ok_json(json!({ "url": url })))
+        Ok(serve_unvetted_documented(
+            "bug_url: URL computed locally, no bug data",
+            json!({ "url": url }),
+        ))
     }
 
     #[tool(
@@ -5579,7 +5585,10 @@ impl BugWarden {
         tracing::info!("tool: bugzilla_server_info");
         let key = self.api_key(&ctx)?;
         match self.bz.server_info(&key).await {
-            Ok(info) => Ok(ok_json(info)),
+            Ok(info) => Ok(serve_unvetted_documented(
+                "bugzilla_server_info: instance metadata, no bug data",
+                info,
+            )),
             // The failed legs already logged themselves inside the
             // client; this names only the fixed line.
             Err(e) => {
@@ -5618,14 +5627,20 @@ impl BugWarden {
                 }
             };
             if ids.is_empty() {
-                return Ok(ok_json(json!({ "products": [] })));
+                return Ok(serve_unvetted_documented(
+                    "bugzilla_products: discovery catalog, never policy-filtered (I16)",
+                    json!({ "products": [] }),
+                ));
             }
             match self
                 .bz
                 .products(&key, &ids, &[], Some(&["id", "name"]))
                 .await
             {
-                Ok(v) => Ok(ok_json(json!({ "products": project_product_catalog(&v) }))),
+                Ok(v) => Ok(serve_unvetted_documented(
+                    "bugzilla_products: discovery catalog, never policy-filtered (I16)",
+                    json!({ "products": project_product_catalog(&v) }),
+                )),
                 Err(e) => Ok(read_refusal(
                     "bugzilla_products",
                     &e,
@@ -5635,7 +5650,10 @@ impl BugWarden {
         } else {
             let names: Vec<&str> = p.products.iter().map(String::as_str).collect();
             match self.bz.products(&key, &[], &names, None).await {
-                Ok(v) => Ok(ok_json(json!({ "products": project_product_detail(&v) }))),
+                Ok(v) => Ok(serve_unvetted_documented(
+                    "bugzilla_products: discovery catalog, never policy-filtered (I16)",
+                    json!({ "products": project_product_detail(&v) }),
+                )),
                 Err(e) => Ok(read_refusal(
                     "bugzilla_products",
                     &e,
@@ -5668,9 +5686,12 @@ impl BugWarden {
         }
         if p.field_names.is_empty() {
             match self.bz.bug_fields(&key, None).await {
-                Ok(v) => Ok(ok_json(json!({
-                    "fields": project_field_catalog(&v, p.on_bug_entry_only)
-                }))),
+                Ok(v) => Ok(serve_unvetted_documented(
+                    "bug_fields: discovery catalog, never policy-filtered (I16)",
+                    json!({
+                        "fields": project_field_catalog(&v, p.on_bug_entry_only)
+                    }),
+                )),
                 Err(e) => Ok(read_refusal("bug_fields", &e, audit_cell(&ctx).as_deref())),
             }
         } else {
@@ -5695,7 +5716,10 @@ impl BugWarden {
                     }
                 }
             }
-            Ok(ok_json(json!({ "fields": fields })))
+            Ok(serve_unvetted_documented(
+                "bug_fields: discovery catalog, never policy-filtered (I16)",
+                json!({ "fields": fields }),
+            ))
         }
     }
 
@@ -5709,7 +5733,10 @@ impl BugWarden {
     ) -> Result<CallToolResult, McpError> {
         tracing::info!("tool: quicksearch_syntax");
         match self.bz.quicksearch_syntax_html().await {
-            Ok(html) => Ok(CallToolResult::success(vec![ContentBlock::text(html)])),
+            Ok(html) => Ok(serve_unvetted_text_documented(
+                "quicksearch_syntax: documentation page, no bug data",
+                html,
+            )),
             Err(e) => Ok(read_refusal(
                 "quicksearch_syntax",
                 &e,
@@ -5728,25 +5755,28 @@ impl BugWarden {
         // read_only, and disabled tool names — never rule names or match
         // criteria.
         let policy = &self.guard.policy;
-        Ok(ok_json(json!({
-            // The same two constants the handshake sends, so a client
-            // cannot be told one identity by `initialize` and another by
-            // this tool.
-            "name": SERVER_NAME,
-            "version": SERVER_VERSION,
-            "bugzilla_server": self.bz.base_url(),
-            "transport": match self.cfg.transport {
-                Transport::Http => "http",
-                Transport::Stdio => "stdio",
-            },
-            "policy": {
-                "rule_count": policy.rules.len(),
-                "default_action": action_name(policy.default_action),
-                "min_bug_age_days": policy.global.min_bug_age_days,
-                "read_only": policy.global.read_only,
-                "disabled_tools": policy.global.disabled_tools,
-            },
-        })))
+        Ok(serve_unvetted_documented(
+            "mcp_server_info: server and policy summary, no bug data",
+            json!({
+                // The same two constants the handshake sends, so a client
+                // cannot be told one identity by `initialize` and another by
+                // this tool.
+                "name": SERVER_NAME,
+                "version": SERVER_VERSION,
+                "bugzilla_server": self.bz.base_url(),
+                "transport": match self.cfg.transport {
+                    Transport::Http => "http",
+                    Transport::Stdio => "stdio",
+                },
+                "policy": {
+                    "rule_count": policy.rules.len(),
+                    "default_action": action_name(policy.default_action),
+                    "min_bug_age_days": policy.global.min_bug_age_days,
+                    "read_only": policy.global.read_only,
+                    "disabled_tools": policy.global.disabled_tools,
+                },
+            }),
+        ))
     }
 
     #[tool(
@@ -12187,5 +12217,97 @@ mod tests {
         registry.insert(&slot);
         let failures = registry.flush().await;
         assert_eq!(failures, 1, "a drain that cannot write counts one failure");
+    }
+
+    /// The reason literals of every `serve_unvetted_documented` /
+    /// `serve_unvetted_text_documented` call in `src`: the first string
+    /// literal after the call's opening paren. The definition itself is
+    /// skipped — its first string literal opens after the closing paren —
+    /// as are doc mentions, which carry no paren.
+    fn collect_hatch_reasons<'a>(src: &'a str, out: &mut BTreeSet<&'a str>) {
+        for needle in [
+            "serve_unvetted_documented(",
+            "serve_unvetted_text_documented(",
+        ] {
+            let mut rest = src;
+            while let Some(at) = rest.find(needle) {
+                let after = &rest[at + needle.len()..];
+                let quote = after.find('"');
+                let close = after.find(')');
+                if let Some(q) = quote {
+                    if close.is_none_or(|c| q < c) {
+                        let body = &after[q + 1..];
+                        let end = body.find('"').expect("a hatch reason must close its quote");
+                        out.insert(&body[..end]);
+                    }
+                }
+                rest = &after[1..];
+            }
+        }
+    }
+
+    #[test]
+    fn every_unvetted_serve_reason_is_in_the_design_table() {
+        // The hatch is only "documented" if the DESIGN.md pipeline table
+        // names its reason: a handler adding a `serve_unvetted_documented`
+        // call whose reason is not in the table must fail here, and a row
+        // left in the table after its call is gone must fail here too.
+        // The sources are read at compile time (`include_str!`), and
+        // `server.rs` is cut at its test module so this test's own
+        // mentions of the hatch names cannot count as call sites. A new
+        // file under `src/` that can serve tool results must be added
+        // to the list below.
+        let design = include_str!("../../../docs/DESIGN.md");
+        let sources = [
+            include_str!("server.rs")
+                .split("\nmod tests {")
+                .next()
+                .expect("server.rs holds a test module"),
+            include_str!("server/vetted.rs"),
+            include_str!("audit.rs"),
+            include_str!("config.rs"),
+            include_str!("http_auth.rs"),
+            include_str!("http_session.rs"),
+            include_str!("lib.rs"),
+            include_str!("main.rs"),
+            include_str!("otel.rs"),
+            include_str!("panic_hook.rs"),
+            include_str!("stdio.rs"),
+            include_str!("testlog.rs"),
+            include_str!("tracing_fields.rs"),
+            include_str!("bin/bugwarden-gen.rs"),
+        ];
+        let mut reasons = BTreeSet::new();
+        for src in sources {
+            collect_hatch_reasons(src, &mut reasons);
+        }
+        assert!(
+            !reasons.is_empty(),
+            "the hatch-reason scan found nothing: the extractor broke, not the hatch"
+        );
+        for reason in &reasons {
+            assert!(
+                design.contains(*reason),
+                "unvetted serve reason {reason:?} is not in the DESIGN.md pipeline table: add its row there, or serve the value through a vetted pipeline"
+            );
+        }
+        for needle in [
+            "serve_unvetted_documented (\"",
+            "serve_unvetted_text_documented (\"",
+        ] {
+            let mut rest = design;
+            while let Some(at) = rest.find(needle) {
+                let after = &rest[at + needle.len()..];
+                let end = after
+                    .find('"')
+                    .expect("a table reason must close its quote");
+                let reason = &after[..end];
+                assert!(
+                    reasons.contains(reason),
+                    "DESIGN.md names unvetted serve reason {reason:?}, but no call site in src/ uses it: the row is stale"
+                );
+                rest = &after[end + 1..];
+            }
+        }
     }
 }
