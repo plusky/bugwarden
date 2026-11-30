@@ -3249,8 +3249,8 @@ pub struct BugWarden {
     abandoned: Arc<AbandonedRegistry>,
 }
 
-/// Per-call guard context: the request's API key plus the caller identity,
-/// resolved lazily and at most once per call.
+/// Per-call guard context: the request's API key, the caller identity
+/// resolved lazily and at most once per call, and the request's audit cell.
 ///
 /// Built once per tool call, at the point the handler resolves its API key
 /// today (before any zero-request refusal) — or, where the handler first
@@ -3260,24 +3260,38 @@ pub struct BugWarden {
 /// call's first classification and never here, so a tool that classifies
 /// nothing makes no `whoami` lookup, and a tool that classifies many times
 /// still makes exactly one (I2: the count is a function of the policy
-/// alone, never of verdicts).
+/// alone, never of verdicts). The audit cell is the one the audit wrapper
+/// inserted into the request extensions, so the guard notes and the audit
+/// record name the same call without re-reading the context at every site.
 pub(crate) struct CallScope<'a> {
     guard: &'a Guard,
     bz: &'a BugzillaClient,
     key: &'a str,
     caller: tokio::sync::OnceCell<Option<String>>,
+    audit: Option<Arc<AuditCell>>,
 }
 
 impl<'a> CallScope<'a> {
-    /// Build the scope for one tool call from the already-resolved key.
-    /// Resolves nothing: the caller is filled on first use.
-    pub(crate) fn new(warden: &'a BugWarden, key: &'a str) -> Self {
+    /// Build the scope for one tool call from the already-resolved key and
+    /// the request context, which supplies the audit cell. Resolves
+    /// nothing: the caller is filled on first use.
+    pub(crate) fn new(
+        warden: &'a BugWarden,
+        key: &'a str,
+        ctx: &RequestContext<RoleServer>,
+    ) -> Self {
         Self {
             guard: &warden.guard,
             bz: &warden.bz,
             key,
             caller: tokio::sync::OnceCell::new(),
+            audit: audit_cell(ctx),
         }
+    }
+
+    /// The request's audit enrichment cell, when auditing is on.
+    pub(crate) fn audit(&self) -> Option<&AuditCell> {
+        self.audit.as_deref()
     }
 
     /// The caller identity, resolved once per call on first use.
@@ -3899,12 +3913,11 @@ impl BugWarden {
         scope: &CallScope<'_>,
         id: u64,
         cap: Capability,
-        ctx: &RequestContext<RoleServer>,
     ) -> Option<CallToolResult> {
         let assessments = self.assess(scope, &[id]).await;
         let entry = assessments.get(&id);
         let allowed = entry.is_some_and(|(access, _)| access.allows(cap));
-        if let Some(cell) = audit_cell(ctx) {
+        if let Some(cell) = scope.audit() {
             let verdict = if allowed {
                 Verdict::Served
             } else {
@@ -3979,7 +3992,7 @@ impl BugWarden {
         // classification below — the assessment, the assemble re-check and
         // the link disclosure — so one verdict cannot be made with the
         // identity and another without it.
-        let scope = CallScope::new(self, &key);
+        let scope = CallScope::new(self, &key, &ctx);
         let assessments = self.assess(&scope, &ids).await;
 
         // Full fetch only for Read-granted ids.
@@ -4079,7 +4092,7 @@ impl BugWarden {
                 Guard::scrub_bug_links(bug, base_url, &allowed);
             }
         }
-        if let Some(cell) = audit_cell(&ctx) {
+        if let Some(cell) = scope.audit() {
             // One record for the whole call: per-id verdicts merge worst-
             // wins. The envelope is the truth (a re-check flip lands a
             // granted id under `restricted`); rules come from the
@@ -4143,11 +4156,8 @@ impl BugWarden {
     ) -> Result<CallToolResult, McpError> {
         tracing::info!(id = p.id, new_since = ?p.new_since, head = ?p.head, tail = ?p.tail, "tool: bug_history");
         let key = self.api_key(&ctx)?;
-        let scope = CallScope::new(self, &key);
-        if let Some(denied) = self
-            .deny_unless(&scope, p.id, Capability::History, &ctx)
-            .await
-        {
+        let scope = CallScope::new(self, &key, &ctx);
+        if let Some(denied) = self.deny_unless(&scope, p.id, Capability::History).await {
             return Ok(denied);
         }
         match self.bz.bug_history(&key, p.id, p.new_since).await {
@@ -4171,7 +4181,7 @@ impl BugWarden {
                     .guard
                     .disclosable(&self.bz, &key, &named, scope.caller().await)
                     .await;
-                if let Some(cell) = audit_cell(&ctx) {
+                if let Some(cell) = scope.audit() {
                     let hidden: Vec<u64> = named.difference(&disclosable).copied().collect();
                     if !hidden.is_empty() {
                         cell.note_suppressed(hidden);
@@ -4191,7 +4201,7 @@ impl BugWarden {
                 };
                 let (shown, omitted) = window_list(entries, p.head, p.tail);
                 if omitted > 0 {
-                    if let Some(cell) = audit_cell(&ctx) {
+                    if let Some(cell) = scope.audit() {
                         cell.note_redacted_client_window("history_window");
                     }
                 }
@@ -4228,11 +4238,8 @@ impl BugWarden {
             "tool: bug_comments"
         );
         let key = self.api_key(&ctx)?;
-        let scope = CallScope::new(self, &key);
-        if let Some(denied) = self
-            .deny_unless(&scope, p.id, Capability::Comments, &ctx)
-            .await
-        {
+        let scope = CallScope::new(self, &key, &ctx);
+        if let Some(denied) = self.deny_unless(&scope, p.id, Capability::Comments).await {
             return Ok(denied);
         }
         match self.bz.bug_comments(&key, p.id, p.new_since).await {
@@ -4252,7 +4259,7 @@ impl BugWarden {
                     .guard
                     .disclosable(&self.bz, &key, &named, scope.caller().await)
                     .await;
-                if let Some(cell) = audit_cell(&ctx) {
+                if let Some(cell) = scope.audit() {
                     // Dropped private comments have no bug id: count only.
                     // Scrubbed duplicate-marker ids are the hidden bugs.
                     cell.note_suppressed_count((total - filtered.len()) as u64);
@@ -4283,7 +4290,7 @@ impl BugWarden {
                     .max_comment_chars
                     .is_some_and(|cap| cap_comment_text(&mut comments, cap));
                 if omitted > 0 || capped {
-                    if let Some(cell) = audit_cell(&ctx) {
+                    if let Some(cell) = scope.audit() {
                         cell.note_redacted_client_window("comments_window");
                     }
                 }
@@ -4362,7 +4369,7 @@ impl BugWarden {
 
         // limit/offset address the bugs the client may see; the guard scans
         // and filters upstream rows to fill that window (I2/I3).
-        let scope = CallScope::new(self, &key);
+        let scope = CallScope::new(self, &key, &ctx);
         // `scanned`/`dropped` are the scan's accounting for the audit
         // record only (issue #29); the response is built from `kept`
         // alone, so it stays byte-identical whatever they hold (I3).
@@ -4419,7 +4426,7 @@ impl BugWarden {
         for bug in projected.iter_mut() {
             Guard::scrub_bug_links(bug, base_url, &allowed);
         }
-        if let Some(cell) = audit_cell(&ctx) {
+        if let Some(cell) = scope.audit() {
             cell.note_verdict(Verdict::Served);
             // The window scan's own accounting (issue #29): rows examined
             // and rows dropped by verdict. A dropping scan upgrades the
@@ -4485,7 +4492,7 @@ impl BugWarden {
             return Ok(refusal);
         }
         let key = self.api_key(&ctx)?;
-        let scope = CallScope::new(self, &key);
+        let scope = CallScope::new(self, &key, &ctx);
 
         let mut payload = serde_json::Map::new();
         payload.insert("product".to_string(), json!(p.product));
@@ -4582,7 +4589,7 @@ impl BugWarden {
             note_refused(&ctx);
             return Ok(err_text(Guard::create_denial()));
         }
-        if let Some(cell) = audit_cell(&ctx) {
+        if let Some(cell) = scope.audit() {
             // may_create judges the request as a whole and names no rule.
             cell.note_verdict(Verdict::Served);
         }
@@ -4621,11 +4628,8 @@ impl BugWarden {
             "tool: add_attachment"
         );
         let key = self.api_key(&ctx)?;
-        let scope = CallScope::new(self, &key);
-        if let Some(denied) = self
-            .deny_unless(&scope, p.bug_id, Capability::Attach, &ctx)
-            .await
-        {
+        let scope = CallScope::new(self, &key, &ctx);
+        if let Some(denied) = self.deny_unless(&scope, p.bug_id, Capability::Attach).await {
             return Ok(denied);
         }
 
@@ -4682,9 +4686,9 @@ impl BugWarden {
             "tool: add_comment"
         );
         let key = self.api_key(&ctx)?;
-        let scope = CallScope::new(self, &key);
+        let scope = CallScope::new(self, &key, &ctx);
         if let Some(denied) = self
-            .deny_unless(&scope, p.bug_id, Capability::Comment, &ctx)
+            .deny_unless(&scope, p.bug_id, Capability::Comment)
             .await
         {
             return Ok(denied);
@@ -4705,7 +4709,7 @@ impl BugWarden {
                 p.bug_id,
                 UpstreamReach::Assessed,
                 &e,
-                audit_cell(&ctx).as_deref(),
+                scope.audit(),
             )),
         }
     }
@@ -4731,11 +4735,8 @@ impl BugWarden {
             "tool: update_bug_status"
         );
         let key = self.api_key(&ctx)?;
-        let scope = CallScope::new(self, &key);
-        if let Some(denied) = self
-            .deny_unless(&scope, p.bug_id, Capability::Status, &ctx)
-            .await
-        {
+        let scope = CallScope::new(self, &key, &ctx);
+        if let Some(denied) = self.deny_unless(&scope, p.bug_id, Capability::Status).await {
             return Ok(denied);
         }
 
@@ -4763,7 +4764,7 @@ impl BugWarden {
                 p.bug_id,
                 reach,
                 &e,
-                audit_cell(&ctx).as_deref(),
+                scope.audit(),
             )),
         }
     }
@@ -4788,11 +4789,8 @@ impl BugWarden {
             "tool: assign_bug"
         );
         let key = self.api_key(&ctx)?;
-        let scope = CallScope::new(self, &key);
-        if let Some(denied) = self
-            .deny_unless(&scope, p.bug_id, Capability::Assign, &ctx)
-            .await
-        {
+        let scope = CallScope::new(self, &key, &ctx);
+        if let Some(denied) = self.deny_unless(&scope, p.bug_id, Capability::Assign).await {
             return Ok(denied);
         }
         let mut payload = serde_json::Map::new();
@@ -4815,7 +4813,7 @@ impl BugWarden {
                 p.bug_id,
                 reach,
                 &e,
-                audit_cell(&ctx).as_deref(),
+                scope.audit(),
             )),
         }
     }
@@ -4952,8 +4950,8 @@ impl BugWarden {
         }
         let mut seen = BTreeSet::new();
         ids.retain(|id| seen.insert(*id));
-        let scope = CallScope::new(self, &key);
-        let cell = audit_cell(&ctx);
+        let scope = CallScope::new(self, &key, &ctx);
+        let cell = scope.audit();
         let assessments = self.assess(&scope, &ids).await;
         let note = |id: u64, verdict: Verdict| {
             if let Some(cell) = &cell {
@@ -5002,7 +5000,7 @@ impl BugWarden {
                 p.bug_id,
                 reach,
                 &e,
-                audit_cell(&ctx).as_deref(),
+                scope.audit(),
             )),
         }
     }
@@ -5080,8 +5078,8 @@ impl BugWarden {
         }
 
         let key = self.api_key(&ctx)?;
-        let scope = CallScope::new(self, &key);
-        let cell = audit_cell(&ctx);
+        let scope = CallScope::new(self, &key, &ctx);
+        let cell = scope.audit();
         let assessments = self.assess(&scope, &ids).await;
         let note = |id: u64, verdict: Verdict| {
             if let Some(cell) = &cell {
@@ -5145,7 +5143,7 @@ impl BugWarden {
                 p.bug_id,
                 UpstreamReach::Unassessed,
                 &e,
-                audit_cell(&ctx).as_deref(),
+                scope.audit(),
             )),
         }
     }
@@ -5170,11 +5168,8 @@ impl BugWarden {
             "tool: add_cc_to_bug"
         );
         let key = self.api_key(&ctx)?;
-        let scope = CallScope::new(self, &key);
-        if let Some(denied) = self
-            .deny_unless(&scope, p.bug_id, Capability::Cc, &ctx)
-            .await
-        {
+        let scope = CallScope::new(self, &key, &ctx);
+        if let Some(denied) = self.deny_unless(&scope, p.bug_id, Capability::Cc).await {
             return Ok(denied);
         }
         let mut payload = serde_json::Map::new();
@@ -5196,7 +5191,7 @@ impl BugWarden {
                 p.bug_id,
                 reach,
                 &e,
-                audit_cell(&ctx).as_deref(),
+                scope.audit(),
             )),
         }
     }
@@ -5228,8 +5223,8 @@ impl BugWarden {
         } else {
             vec![p.bug_id, p.duplicate_of]
         };
-        let scope = CallScope::new(self, &key);
-        let cell = audit_cell(&ctx);
+        let scope = CallScope::new(self, &key, &ctx);
+        let cell = scope.audit();
         let assessments = self.assess(&scope, &ids).await;
         let note = |id: u64, verdict: Verdict| {
             if let Some(cell) = &cell {
@@ -5290,7 +5285,7 @@ impl BugWarden {
                 p.bug_id,
                 UpstreamReach::Unassessed,
                 &e,
-                audit_cell(&ctx).as_deref(),
+                scope.audit(),
             )),
         }
     }
@@ -5310,9 +5305,9 @@ impl BugWarden {
             "tool: list_attachments"
         );
         let key = self.api_key(&ctx)?;
-        let scope = CallScope::new(self, &key);
+        let scope = CallScope::new(self, &key, &ctx);
         if let Some(denied) = self
-            .deny_unless(&scope, p.bug_id, Capability::Attachments, &ctx)
+            .deny_unless(&scope, p.bug_id, Capability::Attachments)
             .await
         {
             return Ok(denied);
@@ -5330,18 +5325,14 @@ impl BugWarden {
                 };
                 let total = items.len();
                 let filtered = self.guard.filter_attachments(items, p.include_private);
-                if let Some(cell) = audit_cell(&ctx) {
+                if let Some(cell) = scope.audit() {
                     // Filtered private attachments have no bug id of
                     // their own: count only.
                     cell.note_suppressed_count((total - filtered.len()) as u64);
                 }
                 Ok(ok_json(Value::Array(filtered)))
             }
-            Err(e) => Ok(read_refusal(
-                "list_attachments",
-                &e,
-                audit_cell(&ctx).as_deref(),
-            )),
+            Err(e) => Ok(read_refusal("list_attachments", &e, scope.audit())),
         }
     }
 
@@ -5392,12 +5383,12 @@ impl BugWarden {
         // Resolved whatever `assess_id` turned out to be: the whoami count
         // is a function of the policy alone, never of what the metadata
         // fetch found (I2).
-        let scope = CallScope::new(self, &key);
+        let scope = CallScope::new(self, &key, &ctx);
         let assessments = self.assess(&scope, &[assess_id]).await;
         let allowed = assessments
             .get(&assess_id)
             .is_some_and(|(access, _)| access.allows(Capability::Attachments));
-        if let Some(cell) = audit_cell(&ctx) {
+        if let Some(cell) = scope.audit() {
             // Every uniform-denial path below upgrades this to Denied;
             // the padding assessment against bug id 0 decides nothing,
             // so no rule is attached there.
@@ -5425,7 +5416,7 @@ impl BugWarden {
         // deciding: every refusal below upgrades the noted verdict to
         // Denied (the note changes no response byte).
         let note_denied = || {
-            if let Some(cell) = audit_cell(&ctx) {
+            if let Some(cell) = scope.audit() {
                 cell.note_verdict(Verdict::Denied);
             }
         };
@@ -5535,7 +5526,7 @@ impl BugWarden {
         let content = match windowed {
             Some(window) => {
                 if window.cut_anything() {
-                    if let Some(cell) = audit_cell(&ctx) {
+                    if let Some(cell) = scope.audit() {
                         cell.note_redacted_client_window("attachment_window");
                     }
                 }
@@ -5769,22 +5760,13 @@ impl BugWarden {
     ) -> Result<CallToolResult, McpError> {
         tracing::info!(id = p.id, "tool: summarize_bug");
         let key = self.api_key(&ctx)?;
-        let scope = CallScope::new(self, &key);
-        if let Some(denied) = self
-            .deny_unless(&scope, p.id, Capability::Comments, &ctx)
-            .await
-        {
+        let scope = CallScope::new(self, &key, &ctx);
+        if let Some(denied) = self.deny_unless(&scope, p.id, Capability::Comments).await {
             return Ok(denied);
         }
         let comments = match self.bz.bug_comments(&key, p.id, None).await {
             Ok(comments) => comments,
-            Err(e) => {
-                return Ok(read_refusal(
-                    "summarize_bug",
-                    &e,
-                    audit_cell(&ctx).as_deref(),
-                ))
-            }
+            Err(e) => return Ok(read_refusal("summarize_bug", &e, scope.audit())),
         };
         let total = comments.len();
         let comments = self.guard.filter_comments(comments, false);
@@ -5799,7 +5781,7 @@ impl BugWarden {
             .guard
             .disclosable(&self.bz, &key, &named, scope.caller().await)
             .await;
-        if let Some(cell) = audit_cell(&ctx) {
+        if let Some(cell) = scope.audit() {
             cell.note_suppressed_count((total - comments.len()) as u64);
             let hidden: Vec<u64> = named.difference(&disclosable).copied().collect();
             if !hidden.is_empty() {
