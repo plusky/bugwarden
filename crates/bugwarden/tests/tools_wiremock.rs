@@ -2899,6 +2899,19 @@ async fn whoami_is_never_called_under_a_policy_without_identity_criteria() {
 }
 
 #[tokio::test]
+async fn quicksearch_limit_zero_still_pays_the_whoami() {
+    // DESIGN.md's pipeline table: `W` is paid even when `limit == 0` —
+    // the caller resolves before the scan's early return, so a zero-limit
+    // quicksearch still costs exactly one whoami under an identity policy.
+    let mock = MockServer::start().await;
+    mount_whoami(&mock, "reporter@example.com", 1).await;
+    mount_search(&mock, vec![]).await;
+    let client = client_for(IDENTITY_POLICY, &mock).await;
+    let result = quicksearch_json_args(&client, json!({ "query": "kernel", "limit": 0 })).await;
+    assert_eq!(result["bugs"], json!([]), "limit 0 serves no bugs");
+}
+
+#[tokio::test]
 async fn created_by_me_keeps_own_reports_in_quicksearch_results() {
     // The caller must reach the guard's search scan, not only bug_info:
     // under the identity policy the caller's own group-restricted bug stays
