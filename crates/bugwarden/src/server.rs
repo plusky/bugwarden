@@ -171,6 +171,18 @@ pub const WRITE_TOOLS: &[&str] = &[
 /// from the router unless `global.allow_discovery = true` (I13, I16).
 pub const DISCOVERY_TOOLS: &[&str] = &["bugzilla_products", "bug_fields"];
 
+/// Read tools that never consult the guard, so no guard verdict exists for
+/// an audit outage to leak. Every other tool is gated under the closed fail
+/// modes: a tool added without a decision here is gated, not served.
+pub const UNGUARDED_READ_TOOLS: &[&str] = &[
+    "bug_url",
+    "mcp_server_info",
+    "quicksearch_syntax",
+    "bugzilla_server_info",
+    "bugzilla_products",
+    "bug_fields",
+];
+
 /// Tool-level failure: error result with a text block (NOT a protocol error).
 fn err_text(msg: impl Into<String>) -> CallToolResult {
     CallToolResult::error(vec![ContentBlock::text(msg.into())])
@@ -223,13 +235,16 @@ fn note_code(cell: Option<&AuditCell>, e: &anyhow::Error) {
     }
 }
 
-/// Whether the pre-dispatch audit gate holds `tool` back while the sink is
-/// already failing: `Open` never gates, `ClosedWritesDenials` gates the
-/// write tools only, `ClosedAll` gates everything.
+/// Whether an audit outage holds `tool` back, before dispatch once the
+/// sink is already failing and in place of the response when the outage is
+/// first met: `Open` never gates, `ClosedWritesDenials` gates every tool
+/// that writes or consults the guard, `ClosedAll` gates everything. The
+/// answer depends on the mode and the tool name alone; a guard verdict must
+/// never enter it, or the refusal tells the client what the guard hid.
 fn gate_applies(fail_mode: FailMode, tool: &str) -> bool {
     match fail_mode {
         FailMode::Open => false,
-        FailMode::ClosedWritesDenials => WRITE_TOOLS.contains(&tool),
+        FailMode::ClosedWritesDenials => !UNGUARDED_READ_TOOLS.contains(&tool),
         FailMode::ClosedAll => true,
     }
 }
@@ -5453,19 +5468,8 @@ impl ServerHandler for BugWarden {
                 (_, Err(_)) => result,
                 // The sink has rate-limit-logged the failure; the gap
                 // marker accounts for the loss after recovery.
-                (FailMode::Open, _) => result,
-                (FailMode::ClosedWritesDenials, _)
-                    if WRITE_TOOLS.contains(&tool.as_str())
-                        || matches!(
-                            guard_verdict,
-                            Some(Verdict::Denied | Verdict::Refused | Verdict::ServedFiltered)
-                        ) =>
-                {
-                    Ok(audit_refusal(&tool).into())
-                }
-                // A read the guard fully allowed serves unaudited.
-                (FailMode::ClosedWritesDenials, _) => result,
-                (FailMode::ClosedAll, _) => Ok(audit_refusal(&tool).into()),
+                (mode, _) if gate_applies(mode, &tool) => Ok(audit_refusal(&tool).into()),
+                (_, _) => result,
             },
         }
     }
@@ -7668,6 +7672,57 @@ mod tests {
         );
     }
 
+    #[test]
+    fn every_tool_has_one_gate_class_under_closed_writes_denials() {
+        // A new tool fails here until it is classified: gating it is the
+        // default, and serving it through an outage is a decision to write
+        // down in `UNGUARDED_READ_TOOLS`.
+        const GUARDED_READ_TOOLS: &[&str] = &[
+            "bug_info",
+            "bug_history",
+            "bug_comments",
+            "bugs_quicksearch",
+            "list_attachments",
+            "download_attachment",
+            "summarize_bug",
+        ];
+        let routed: BTreeSet<String> = BugWarden::tool_router()
+            .list_all()
+            .iter()
+            .map(|t| t.name.to_string())
+            .collect();
+        let classes: [(&str, &[&str]); 3] = [
+            ("WRITE_TOOLS", WRITE_TOOLS),
+            ("UNGUARDED_READ_TOOLS", UNGUARDED_READ_TOOLS),
+            ("GUARDED_READ_TOOLS", GUARDED_READ_TOOLS),
+        ];
+        let mut classified = BTreeSet::new();
+        for (class, names) in classes {
+            for name in names {
+                assert!(routed.contains(*name), "{class} lists unrouted {name}");
+                assert!(
+                    classified.insert(name.to_string()),
+                    "{name} is in two classes"
+                );
+            }
+        }
+        assert_eq!(
+            classified, routed,
+            "every routed tool has exactly one class"
+        );
+
+        for name in WRITE_TOOLS.iter().chain(GUARDED_READ_TOOLS) {
+            assert!(gate_applies(FailMode::ClosedWritesDenials, name), "{name}");
+        }
+        for name in UNGUARDED_READ_TOOLS {
+            assert!(!gate_applies(FailMode::ClosedWritesDenials, name), "{name}");
+        }
+        for name in &routed {
+            assert!(gate_applies(FailMode::ClosedAll, name), "{name}");
+            assert!(!gate_applies(FailMode::Open, name), "{name}");
+        }
+    }
+
     // ---------- upstream failures of the write tools ----------
 
     /// The seven bug-update tools, the only names the hint table may carry.
@@ -8728,7 +8783,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn closed_writes_denials_scopes_refusal_to_writes_and_non_clean_reads() {
+    async fn closed_writes_denials_refuses_writes_and_guarded_reads_and_serves_the_rest() {
         let mock = MockServer::start().await;
         mount_bug7(&mock).await;
         Mock::given(method("POST"))
@@ -8744,9 +8799,9 @@ mod tests {
         audit.sink.set_fail_writes(true);
         let client = mcp_client("", &mock.uri(), Some(Arc::clone(&audit))).await;
 
-        // A read the guard fully allows serves unaudited.
-        let served = call(&client, "bug_history", json!({ "id": 7 })).await;
-        assert!(!is_error(&served), "a clean read must serve unaudited");
+        // A tool that never consults the guard serves unaudited.
+        let served = call(&client, "bug_url", json!({ "bug_id": 7 })).await;
+        assert!(!is_error(&served), "an unguarded tool must serve unaudited");
 
         // A write refuses BEFORE any upstream request (the sink is
         // already failing, so the gate closes pre-dispatch: no classify,
@@ -8766,22 +8821,33 @@ mod tests {
             "a gated write must not contact upstream at all"
         );
 
-        // A read whose guard suppressed something (a private comment
-        // filtered out) refuses.
+        // Every guarded read refuses, whatever the guard would have
+        // decided: one the guard fully allows, and one that filters.
+        let clean = call(&client, "bug_history", json!({ "id": 7 })).await;
+        assert!(is_error(&clean));
+        assert_eq!(text_of(&clean), "Failed to fetch bug history");
         let filtered = call(&client, "bug_comments", json!({ "id": 7 })).await;
         assert!(is_error(&filtered));
         assert_eq!(text_of(&filtered), "Failed to fetch bug comments");
 
         // Recovery: the unaudited work shows up as the gap marker's drop
-        // count — initialize, the served read, the gated write's refusal
-        // record, and the filtered read.
+        // count — initialize, the served unguarded call, the gated write's
+        // refusal record, and the two gated reads.
         audit.sink.set_fail_writes(false);
+        // The gate's own refusal record is what clears the outage, and
+        // that call is still refused.
+        let recovering = call(&client, "bug_history", json!({ "id": 7 })).await;
+        assert!(is_error(&recovering));
         let again = call(&client, "bug_history", json!({ "id": 7 })).await;
         assert!(!is_error(&again));
         let events = read_audit_events(&audit_path);
-        assert_eq!(events.len(), 2, "gap marker + the recovered call");
+        assert_eq!(
+            events.len(),
+            3,
+            "gap marker + the refusal + the served call"
+        );
         match &events[0].kind {
-            AuditEventKind::AuditGap(gap) => assert_eq!(gap.dropped, 4),
+            AuditEventKind::AuditGap(gap) => assert_eq!(gap.dropped, 5),
             other => panic!("expected audit_gap first after recovery, got {other:?}"),
         }
     }
@@ -8821,6 +8887,253 @@ mod tests {
         let swapped = call(&client, "add_comment", args).await;
         assert!(is_error(&swapped));
         assert_eq!(text_of(&swapped), "Failed to create a comment");
+    }
+
+    const HIDE_SECRET: &str = concat!(
+        "[[rule]]\nname = \"hide-secret\"\naction = \"deny\"\n",
+        "[rule.match]\nproducts = [\"Secret*\"]\n",
+    );
+
+    /// Bug 7 with the id=0 padding fetch and the given history and comment
+    /// thread.
+    async fn mount_bug7_thread(mock: &MockServer, history: Value, comments: Value) {
+        Mock::given(method("GET"))
+            .and(path("/rest/bug"))
+            .and(query_param("id", "0"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "bugs": [] })))
+            .mount(mock)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/bug"))
+            .and(query_param("id", "7"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({ "bugs": [world_bug(7)] })),
+            )
+            .mount(mock)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/bug/7/history"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "bugs": [{ "id": 7, "history": history }]
+            })))
+            .mount(mock)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/bug/7/comment"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "bugs": { "7": { "comments": comments } }
+            })))
+            .mount(mock)
+            .await;
+    }
+
+    fn comment(id: u64, is_private: bool) -> Value {
+        json!({ "id": id, "bug_id": 7, "is_private": is_private, "text": "text" })
+    }
+
+    fn status_change(day: u8) -> Value {
+        json!({
+            "when": format!("2020-01-0{day}T00:00:00Z"),
+            "who": "dev@example.org",
+            "changes": [{ "field_name": "status", "added": "CONFIRMED", "removed": "NEW" }],
+        })
+    }
+
+    /// An upstream world differing from its twin only in something the
+    /// guard hides from the client.
+    #[derive(Clone, Copy)]
+    enum World {
+        PrivateComment,
+        PublicComments,
+        HiddenSearchRow,
+        VisibleSearchRows,
+        HiddenLink,
+        NoLink,
+        Thread,
+    }
+
+    impl World {
+        async fn mount(self, mock: &MockServer) {
+            match self {
+                Self::PrivateComment => {
+                    mount_bug7_thread(
+                        mock,
+                        json!([]),
+                        json!([comment(1, false), comment(2, true)]),
+                    )
+                    .await;
+                }
+                Self::PublicComments => {
+                    mount_bug7_thread(
+                        mock,
+                        json!([]),
+                        json!([comment(1, false), comment(2, false)]),
+                    )
+                    .await;
+                }
+                Self::Thread => {
+                    mount_bug7_thread(
+                        mock,
+                        json!([status_change(1), status_change(2), status_change(3)]),
+                        json!([comment(1, false), comment(2, false), comment(3, false)]),
+                    )
+                    .await;
+                }
+                Self::HiddenSearchRow | Self::VisibleSearchRows => {
+                    let mut rows = vec![world_bug(1), world_bug(3)];
+                    if matches!(self, Self::HiddenSearchRow) {
+                        let mut secret = world_bug(2);
+                        secret["product"] = json!("SecretSauce");
+                        rows.insert(1, secret);
+                    }
+                    Mock::given(method("GET"))
+                        .and(path("/rest/bug"))
+                        .respond_with(move |req: &wiremock::Request| {
+                            let q: std::collections::HashMap<_, _> =
+                                req.url.query_pairs().collect();
+                            if !q.contains_key("quicksearch") {
+                                return ResponseTemplate::new(200)
+                                    .set_body_json(json!({ "bugs": [] }));
+                            }
+                            let get = |k: &str| q.get(k).and_then(|v| v.parse::<usize>().ok());
+                            let offset = get("offset").unwrap_or(0);
+                            let limit = get("limit").unwrap_or(rows.len());
+                            let page: Vec<_> =
+                                rows.iter().skip(offset).take(limit).cloned().collect();
+                            ResponseTemplate::new(200).set_body_json(json!({ "bugs": page }))
+                        })
+                        .mount(mock)
+                        .await;
+                }
+                Self::HiddenLink | Self::NoLink => {
+                    let mut bug = world_bug(7);
+                    bug["depends_on"] = if matches!(self, Self::HiddenLink) {
+                        json!([666])
+                    } else {
+                        json!([])
+                    };
+                    let mut secret = world_bug(666);
+                    secret["product"] = json!("SecretSauce");
+                    for (id, body) in [(0, None), (7, Some(bug)), (666, Some(secret))] {
+                        let bugs = body.map_or_else(Vec::new, |b| vec![b]);
+                        Mock::given(method("GET"))
+                            .and(path("/rest/bug"))
+                            .and(query_param("id", id.to_string()))
+                            .respond_with(
+                                ResponseTemplate::new(200).set_body_json(json!({ "bugs": bugs })),
+                            )
+                            .mount(mock)
+                            .await;
+                    }
+                }
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Outage {
+        /// The sink is failing before the first call: the pre-dispatch gate.
+        FromStart,
+        /// The sink fails after a healthy handshake: the first call meets
+        /// the outage on the response path.
+        AfterHandshake,
+    }
+
+    async fn outage_outcome(
+        world: World,
+        policy: &str,
+        outage: Outage,
+        tool: &str,
+        args: Value,
+    ) -> (bool, String, usize) {
+        let mock = MockServer::start().await;
+        world.mount(&mock).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (audit, _path) = audit_state(dir.path(), FailMode::ClosedWritesDenials);
+        if matches!(outage, Outage::FromStart) {
+            audit.sink.set_fail_writes(true);
+        }
+        let client = mcp_client(policy, &mock.uri(), Some(Arc::clone(&audit))).await;
+        if matches!(outage, Outage::AfterHandshake) {
+            audit.sink.set_fail_writes(true);
+        }
+        let result = call(&client, tool, args).await;
+        let upstream = mock.received_requests().await.unwrap().len();
+        (is_error(&result), text_of(&result), upstream)
+    }
+
+    /// Two calls differing only in something the guard hides from the
+    /// client get the same answer from a failing sink, in both timings.
+    async fn assert_outage_hides_no_verdict(
+        tool: &str,
+        policy: &str,
+        left: (World, Value),
+        right: (World, Value),
+    ) {
+        for outage in [Outage::FromStart, Outage::AfterHandshake] {
+            let l = outage_outcome(left.0, policy, outage, tool, left.1.clone()).await;
+            let r = outage_outcome(right.0, policy, outage, tool, right.1.clone()).await;
+            assert_eq!(
+                l, r,
+                "{tool} under {outage:?}: the outage told the pair apart"
+            );
+            assert!(l.0, "{tool} under {outage:?}: a guarded read must refuse");
+        }
+    }
+
+    #[tokio::test]
+    async fn closed_writes_denials_refusal_ignores_a_private_comment() {
+        assert_outage_hides_no_verdict(
+            "bug_comments",
+            "",
+            (World::PrivateComment, json!({ "id": 7 })),
+            (World::PublicComments, json!({ "id": 7 })),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn closed_writes_denials_refusal_ignores_a_dropped_search_row() {
+        assert_outage_hides_no_verdict(
+            "bugs_quicksearch",
+            HIDE_SECRET,
+            (World::HiddenSearchRow, json!({ "query": "q" })),
+            (World::VisibleSearchRows, json!({ "query": "q" })),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn closed_writes_denials_refusal_ignores_a_scrubbed_link() {
+        assert_outage_hides_no_verdict(
+            "bug_info",
+            HIDE_SECRET,
+            (World::HiddenLink, json!({ "bug_ids": [7] })),
+            (World::NoLink, json!({ "bug_ids": [7] })),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn closed_writes_denials_refusal_ignores_a_history_window() {
+        assert_outage_hides_no_verdict(
+            "bug_history",
+            "",
+            (World::Thread, json!({ "id": 7, "head": 1 })),
+            (World::Thread, json!({ "id": 7 })),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn closed_writes_denials_refusal_ignores_a_comment_window() {
+        assert_outage_hides_no_verdict(
+            "bug_comments",
+            "",
+            (World::Thread, json!({ "id": 7, "tail": 1 })),
+            (World::Thread, json!({ "id": 7 })),
+        )
+        .await;
     }
 
     #[tokio::test]

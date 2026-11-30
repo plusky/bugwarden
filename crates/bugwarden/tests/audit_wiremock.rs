@@ -461,6 +461,34 @@ async fn every_routed_tool_writes_exactly_one_record_per_call() {
 }
 
 #[tokio::test]
+async fn unguarded_read_tools_never_record_a_hiding_verdict() {
+    // The outage gate serves these through `closed_writes_denials`, which
+    // is only sound while the guard has nothing to say about them: a tool
+    // that began recording a denial or a filtered serve would leak it
+    // through that serving.
+    let mock = MockServer::start().await;
+    mount_fixture(&mock).await;
+    let audited = audited_client_for(
+        "default_action = \"deny\"\n[global]\nallow_discovery = true\n",
+        &mock,
+        "test-key",
+    )
+    .await;
+    for tool in bugwarden::server::UNGUARDED_READ_TOOLS {
+        let _ = call(&audited.client, tool, minimal_args(tool)).await;
+        let events = read_events(&audited.audit_path);
+        let verdict = last_tool_call(&events)
+            .guard
+            .as_ref()
+            .map(|guard| guard.verdict);
+        assert!(
+            !matches!(verdict, Some(Verdict::Denied | Verdict::ServedFiltered)),
+            "{tool} recorded {verdict:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn refusal_paths_write_exactly_one_record_each() {
     // hide-secret first (it decides bug 99); the group_restricted rule
     // makes may_create refuse ALL creation — the documented behaviour of

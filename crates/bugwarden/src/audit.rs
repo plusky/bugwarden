@@ -240,10 +240,11 @@ pub enum FailMode {
     /// (see [`AuditGapEvent`]), but requests made while the sink is down
     /// are lost to the record. Availability over accountability.
     Open,
-    /// Reads the guard fully allows still proceed unaudited; write
-    /// operations and any call where the guard suppressed, denied, or
-    /// refused something are refused until their record can be persisted
-    /// again.
+    /// Write operations and every tool that consults the guard are refused
+    /// until their record can be persisted again, whatever the guard
+    /// decided; only tools that never consult it keep serving unaudited.
+    /// The refusal depends on the tool name alone, so it cannot reveal what
+    /// the guard hid.
     ClosedWritesDenials,
     /// Every tool call is refused until its record can be persisted.
     /// Accountability over availability: an unmonitored full disk turns
