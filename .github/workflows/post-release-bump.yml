@@ -1,0 +1,186 @@
+---
+name: post-release-bump
+# After the release workflow publishes a release, bump the workspace version
+# to the next patch and open the bump PR. The PR is reviewed and merged like
+# any other: automerge only covers Dependabot cargo bumps, so this one waits
+# for a human.
+# Trigger is workflow_run, not release: [published]: release.yml creates the
+# release with GITHUB_TOKEN, which suppresses release-event triggers.
+# The bump branch is pushed and the PR opened with a fine-grained PAT
+# (secrets.BUMP_PAT): a PR opened with GITHUB_TOKEN starts no workflows,
+# so the bump PR would get no CI. Events the PAT creates trigger workflows.
+on:
+  workflow_run:
+    workflows: [release]
+    types: [completed]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  # Serialized: two releases in quick succession must not race on the same
+  # bump branch. Runs take minutes, so queueing costs nothing.
+  group: post-release-bump
+  cancel-in-progress: false
+
+jobs:
+  bump:
+    # Only a successful release run bumps: a failed release leaves no
+    # release to bump after.
+    if: github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          # Default persist-credentials: this job pushes the bump branch.
+          # (release.yml sets false for hermetic builds; this job is the
+          # opposite — it writes back to the repo.)
+          # Push with the PAT, not GITHUB_TOKEN: a push the PAT creates
+          # triggers workflows, so the bump PR runs CI.
+          token: ${{ secrets.BUMP_PAT }}
+          ref: ${{ github.event.repository.default_branch }}
+
+      - name: Check bump token is configured
+        env:
+          BUMP_TOKEN: ${{ secrets.BUMP_PAT }}
+        run: |
+          if [ -z "${BUMP_TOKEN}" ]; then
+            echo "::error::secrets.BUMP_PAT is not set. Create a fine-grained PAT with contents:write and pull-requests:write on geckonia/bugwarden and store it as BUMP_PAT."
+            exit 1
+          fi
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c  # master
+        with:
+          # Keep in sync with rust-toolchain.toml.
+          toolchain: "1.100.0"
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+        with:
+          workspaces: . -> target
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Compute the next patch version
+        id: versions
+        shell: bash
+        env:
+          TAG: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          set -euo pipefail
+          tag="$TAG"
+          # Tags are bare versions, no "v" prefix (see release.yml).
+          if [[ "$tag" =~ ^[0-9]+\.[0-9]+\.[0-9]+- ]]; then
+            # Pre-release tag (0.9.0-rc.1): after an rc the next version is
+            # a human decision, not the next patch.
+            echo "release tag '$tag' is a pre-release; skipping the bump"
+            echo "skip=true" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ ! "$tag" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::release tag '$tag' is not a plain X.Y.Z version"
+            exit 1
+          fi
+          cur="$tag"
+          next="$(awk -F. '{printf "%d.%d.%d", $1, $2, $3+1}' <<<"$tag")"
+          {
+            echo "cur=$cur"
+            echo "next=$next"
+            echo "branch=release/$next"
+          } >>"$GITHUB_OUTPUT"
+      - name: Guard against a duplicate or already-bumped tree
+        id: guard
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [ "${{ steps.versions.outputs.skip }}" = "true" ]; then
+            echo "skip=true" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+          pkg="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)"
+          if [ "$pkg" = "${{ steps.versions.outputs.next }}" ]; then
+            echo "workspace is already at ${{ steps.versions.outputs.next }} (a manual bump landed first)"
+            echo "skip=true" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$pkg" != "${{ steps.versions.outputs.cur }}" ]; then
+            # A manual bump landed first, ahead of the next patch.
+            if [ "$(printf '%s\n%s\n' "${{ steps.versions.outputs.cur }}" "$pkg" | sort -V | tail -n 1)" = "$pkg" ]; then
+              echo "workspace is already at $pkg, past the released ${{ steps.versions.outputs.cur }} (a manual bump landed first)"
+              echo "skip=true" >>"$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "::error::workspace version '$pkg' is neither the released '${{ steps.versions.outputs.cur }}' nor the next '${{ steps.versions.outputs.next }}'"
+            exit 1
+          fi
+          pr_json="$(gh pr list --head "${{ steps.versions.outputs.branch }}" --state open --json number)" || { echo "::error::failed to list open PRs for ${{ steps.versions.outputs.branch }}"; exit 1; }
+          if [ "$(printf '%s' "$pr_json" | jq 'length')" != "0" ]; then
+            echo "a bump PR for ${{ steps.versions.outputs.next }} is already open"
+            echo "skip=true" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -n "$(git ls-remote --heads origin "${{ steps.versions.outputs.branch }}")" ]; then
+            echo "::error::branch ${{ steps.versions.outputs.branch }} already exists on the remote with no open PR; delete it and re-run"
+            exit 1
+          fi
+          echo "skip=false" >>"$GITHUB_OUTPUT"
+      - name: Bump the manifests
+        if: steps.guard.outputs.skip != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cur="${{ steps.versions.outputs.cur }}"
+          next="${{ steps.versions.outputs.next }}"
+          # The workspace version: exactly one such line in Cargo.toml.
+          sed -i "s/^version = \"$cur\"/version = \"$next\"/" Cargo.toml
+          [ "$(grep -c "^version = \"$next\"" Cargo.toml)" = 1 ] || { echo "::error::workspace version bump did not apply exactly once"; exit 1; }
+          # The internal path requirement: bugwarden pins its sibling by version.
+          sed -i "s|bugwarden-core = { path = \"../bugwarden-core\", version = \"$cur\" }|bugwarden-core = { path = \"../bugwarden-core\", version = \"$next\" }|" crates/bugwarden/Cargo.toml
+          grep -qF "bugwarden-core = { path = \"../bugwarden-core\", version = \"$next\" }" crates/bugwarden/Cargo.toml || { echo "::error::bugwarden-core requirement bump did not apply"; exit 1; }
+      - name: Update the lockfile
+        if: steps.guard.outputs.skip != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          next="${{ steps.versions.outputs.next }}"
+          cargo update -p bugwarden --precise "$next"
+          cargo update -p bugwarden-core --precise "$next"
+          cargo metadata --locked --format-version 1 >/dev/null
+      - name: Regenerate the man page and completions
+        if: steps.guard.outputs.skip != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo run --locked -p bugwarden --features gen --bin bugwarden-gen
+          # The bump is version-only: exactly these four files may change
+          # (the same four #464 touched).
+          files="$(git status --porcelain | awk '{print $2}' | sort)"
+          want="$(printf 'Cargo.lock\nCargo.toml\ncrates/bugwarden/Cargo.toml\ncrates/bugwarden/man/bugwarden.1\n')"
+          [ "$files" = "$want" ] || { echo "::error::unexpected changed files after the bump:"; echo "$files"; exit 1; }
+      - name: Open the bump PR
+        if: steps.guard.outputs.skip != 'true'
+        shell: bash
+        env:
+          # gh authenticates with the PAT in this step, so the PR it
+          # opens triggers workflows like any other change.
+          GH_TOKEN: ${{ secrets.BUMP_PAT }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cur="${{ steps.versions.outputs.cur }}"
+          next="${{ steps.versions.outputs.next }}"
+          branch="${{ steps.versions.outputs.branch }}"
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$branch"
+          git add Cargo.toml Cargo.lock crates/bugwarden/Cargo.toml crates/bugwarden/man/bugwarden.1
+          git commit -m "chore(release): bump version to $next"
+          git push origin "$branch"
+          gh pr create --base "${{ github.event.repository.default_branch }}" --head "$branch" \
+            --title "chore(release): bump version to $next" \
+            --body "Bump the workspace version to $next after the $cur release was published.
+
+          Opened automatically by the post-release-bump workflow. Reviewed and merged like any other PR."
